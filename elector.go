@@ -25,7 +25,9 @@ type Elector interface {
 	// itself forever; use `go elector.Stop()` instead.
 	Stop() error
 
-	// IsLeader returns true if this instance is currently the leader
+	// IsLeader returns true if this instance is currently the leader. It
+	// returns false once LeaderTimeout has passed since the last successful
+	// renewal, even if the election loop hasn't stepped down yet.
 	IsLeader() bool
 
 	// WaitForLeadership blocks until this instance becomes leader

@@ -24,8 +24,12 @@ type S3Elector struct {
 	storage Storage
 	logger  *slog.Logger
 
-	mu                sync.RWMutex
-	isLeader          bool
+	mu       sync.RWMutex
+	isLeader bool
+	// leaseExpires is when other servers may take over, LeaderTimeout after
+	// our last successful write. We stop counting as leader at that point,
+	// even if storage calls are failing or hanging.
+	leaseExpires      time.Time
 	currentLeaderID   string
 	currentLeaderAddr string
 	lastLeaderSeen    time.Time
@@ -161,7 +165,13 @@ func (e *S3Elector) Stop() error {
 func (e *S3Elector) IsLeader() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.isLeader
+	return e.holdsLease()
+}
+
+// holdsLease reports whether we're leader and our lease hasn't run out. The
+// caller must hold e.mu.
+func (e *S3Elector) holdsLease() bool {
+	return e.isLeader && time.Now().Before(e.leaseExpires)
 }
 
 // WaitForLeadership blocks until this instance becomes leader
@@ -227,7 +237,7 @@ func (e *S3Elector) GetLeadershipStatus() *LeadershipStatus {
 	defer e.mu.RUnlock()
 
 	return &LeadershipStatus{
-		IsLeader:         e.isLeader,
+		IsLeader:         e.holdsLease(),
 		LeaderID:         e.currentLeaderID,
 		LeaderAddr:       e.currentLeaderAddr,
 		LeaderLastSeen:   e.lastLeaderSeen,
@@ -302,9 +312,20 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 	e.mu.RLock()
 	cfg := e.config
 	isLeader := e.isLeader
+	leaseExpires := e.leaseExpires
 	cachedLeaderAddr := e.currentLeaderAddr
 	e.mu.RUnlock()
 	lockKey := cfg.LockfilePath
+
+	// Give up on a leader's storage calls once its lease runs out, so a hung
+	// call can't keep us from stepping down. If the lease has already run
+	// out, the read below fails straight away and we step down.
+	storageCtx := ctx
+	if isLeader {
+		var cancel context.CancelFunc
+		storageCtx, cancel = context.WithDeadline(ctx, leaseExpires)
+		defer cancel()
+	}
 
 	e.logger.Debug("Performing election cycle", "lockKey", lockKey, "isLeader", isLeader, "stable", stable)
 
@@ -324,16 +345,17 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 			// Peer check failed, fall back to S3
 			e.logger.Debug("Peer health check failed, falling back to S3", "error", peerErr)
 			peerFailed = true
-			leaderRecord, err = e.readLeaderRecord(ctx, lockKey)
+			leaderRecord, err = e.readLeaderRecord(storageCtx, lockKey)
 		}
 	} else {
 		// Leaders, transitions, non-peer mode, or no cached address - use S3
-		leaderRecord, err = e.readLeaderRecord(ctx, lockKey)
+		leaderRecord, err = e.readLeaderRecord(storageCtx, lockKey)
 	}
 
 	if err != nil {
 		e.logger.Warn("Failed to read leader record", "error", err)
 		e.incrementFailureCount()
+		e.stepDownIfLeaseExpired(ctx, cfg)
 		return false
 	}
 
@@ -350,29 +372,29 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		timeSinceUpdate := now.Sub(leaderRecord.LastUpdated)
 		leaderActive := !leaderRecord.resigned() && timeSinceUpdate < cfg.LeaderTimeout
 
-		// If the leader is still active and it's us, update our record
-		if leaderRecord.LeaderID == cfg.ServerID && leaderActive {
-			if err := e.updateLeaderRecord(ctx, cfg, leaderRecord.Metadata.ETag); err != nil {
+		ownRecord := leaderRecord.LeaderID == cfg.ServerID
+
+		// If we're leader and our record is still active, renew it. If the
+		// record is ours but we aren't leader (say after a restart, or after
+		// our lease ran out), claim it below so the acquire hook runs.
+		if isLeader && ownRecord && leaderActive {
+			expires, err := e.updateLeaderRecord(storageCtx, cfg, leaderRecord.Metadata.ETag)
+			if err != nil {
 				e.logger.Error("Failed to update leader record", "error", err)
 				e.incrementFailureCount()
+				e.stepDownIfLeaseExpired(ctx, cfg)
 				return false
 			}
 
 			e.mu.Lock()
-			// A cancelled context means Stop has started, so don't take leadership
-			// back. Stop resigns the record once this cycle finishes.
-			if !e.isLeader && ctx.Err() == nil {
-				e.isLeader = true
-				e.logger.Info("Confirmed leadership")
-				e.notifyLeadershipChange(true)
-			}
+			e.leaseExpires = expires
 			e.consecutiveFails = 0
 			e.mu.Unlock()
 			return false
 		}
 
 		// If the leader is still active but not us, we're a follower
-		if leaderActive {
+		if leaderActive && !ownRecord {
 			var shouldCallHook bool
 
 			e.mu.Lock()
@@ -400,11 +422,16 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 			return !peerFailed
 		}
 
-		e.logger.Info("Leader appears inactive", "leaderID", leaderRecord.LeaderID, "timeSinceUpdate", timeSinceUpdate)
+		if leaderActive {
+			e.logger.Info("Reclaiming our own active leader record")
+		} else {
+			e.logger.Info("Leader appears inactive", "leaderID", leaderRecord.LeaderID, "timeSinceUpdate", timeSinceUpdate)
+		}
 	}
 
 	// Step 3: No active leader, attempt to become leader
-	if err := e.attemptLeadership(ctx, cfg, leaderRecord); err != nil {
+	expires, err := e.attemptLeadership(storageCtx, cfg, leaderRecord)
+	if err != nil {
 		e.logger.Warn("Failed to acquire leadership", "error", err)
 		e.incrementFailureCount()
 
@@ -438,6 +465,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		e.isLeader = true
 		e.lastElectionTime = now
 	}
+	e.leaseExpires = expires
 	e.currentLeaderID = cfg.ServerID
 	e.currentLeaderAddr = cfg.ServerAddr
 	e.lastLeaderSeen = now
@@ -497,8 +525,10 @@ func (e *S3Elector) readLeaderRecord(ctx context.Context, key string) (*LeaderRe
 	return &record, nil
 }
 
-// updateLeaderRecord updates the leader record in storage using conditional write
-func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, etag string) error {
+// updateLeaderRecord updates the leader record in storage using conditional
+// write. It returns when our lease expires: other servers count the record as
+// active for LeaderTimeout after the LastUpdated time we write.
+func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, etag string) (time.Time, error) {
 	record := &LeaderRecord{
 		LeaderID:    cfg.ServerID,
 		LeaderAddr:  cfg.ServerAddr,
@@ -507,14 +537,17 @@ func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, 
 
 	data, err := json.Marshal(record)
 	if err != nil {
-		return fmt.Errorf("failed to marshal leader record: %w", err)
+		return time.Time{}, fmt.Errorf("failed to marshal leader record: %w", err)
 	}
 
-	return e.storage.PutIfMatch(ctx, cfg.LockfilePath, data, etag)
+	if err := e.storage.PutIfMatch(ctx, cfg.LockfilePath, data, etag); err != nil {
+		return time.Time{}, err
+	}
+	return record.LastUpdated.Add(cfg.LeaderTimeout), nil
 }
 
 // attemptLeadership attempts to acquire leadership through conditional writes
-func (e *S3Elector) attemptLeadership(ctx context.Context, cfg *ElectorConfig, currentRecord *LeaderRecord) error {
+func (e *S3Elector) attemptLeadership(ctx context.Context, cfg *ElectorConfig, currentRecord *LeaderRecord) (time.Time, error) {
 	// Get the ETag from current record if it exists, empty string if not
 	etag := ""
 	if currentRecord != nil {
@@ -577,6 +610,30 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	} else {
 		e.logger.Info("Successfully resigned from leadership")
 	}
+}
+
+// stepDownIfLeaseExpired stops us counting as leader once our lease has run
+// out without a renewal, and runs OnLoseLeadership. Another server may
+// already have taken over. If Stop has already stepped down, it calls the
+// hook itself.
+func (e *S3Elector) stepDownIfLeaseExpired(ctx context.Context, cfg *ElectorConfig) {
+	e.mu.Lock()
+	expired := e.isLeader && !time.Now().Before(e.leaseExpires)
+	if expired {
+		e.isLeader = false
+	}
+	e.mu.Unlock()
+	if !expired {
+		return
+	}
+
+	e.logger.Warn("Lost leadership: lease expired without a successful renewal")
+	if cfg.OnLoseLeadership != nil {
+		if err := cfg.OnLoseLeadership(ctx); err != nil {
+			e.logger.Warn("OnLoseLeadership hook failed", "error", err)
+		}
+	}
+	e.notifyLeadershipChange(false)
 }
 
 // incrementFailureCount increments the consecutive failure count

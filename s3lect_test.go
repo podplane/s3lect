@@ -1055,18 +1055,46 @@ type countingStorage struct {
 	Storage
 	gets, puts         atomic.Int32
 	failGets, failPuts atomic.Bool
+	// hang makes calls block until it's cleared or their context is done
+	hang atomic.Bool
+	// lastPut is when the last successful write started, in Unix nanoseconds
+	lastPut atomic.Int64
+}
+
+// waitWhileHung blocks while hang is set, unless the context is done first.
+func (s *countingStorage) waitWhileHung(ctx context.Context) error {
+	for s.hang.Load() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return nil
 }
 
 func (s *countingStorage) Get(ctx context.Context, key string) ([]byte, string, error) {
 	s.gets.Add(1)
+	if err := s.waitWhileHung(ctx); err != nil {
+		return nil, "", err
+	}
 	if s.failGets.Load() {
 		return nil, "", errors.New("injected read failure")
 	}
 	return s.Storage.Get(ctx, key)
 }
 
-func (s *countingStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
+func (s *countingStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) (err error) {
 	s.puts.Add(1)
+	start := time.Now()
+	defer func() {
+		if err == nil {
+			s.lastPut.Store(start.UnixNano())
+		}
+	}()
+	if err := s.waitWhileHung(ctx); err != nil {
+		return err
+	}
 	if s.failPuts.Load() {
 		return errors.New("injected write failure")
 	}
@@ -1325,5 +1353,84 @@ func TestPeerModeIgnoresInfrequentInterval(t *testing.T) {
 	}
 	if got := requests.Load(); got < 5 {
 		t.Errorf("follower made %d peer checks in 300ms, want about 15 at FrequentInterval", got)
+	}
+}
+
+// TestLeaseFencing checks that a leader that can't renew its record stops
+// counting as leader by the time its lease runs out, when another server
+// may take over. It must also run OnLoseLeadership, and run
+// OnAcquireLeadership again when it later takes back leadership.
+func TestLeaseFencing(t *testing.T) {
+	const leaderTimeout = 200 * time.Millisecond
+	for _, failure := range []string{"failed renewals", "failed reads", "hung storage"} {
+		t.Run(failure, func(t *testing.T) {
+			acquired := make(chan struct{}, 2)
+			lost := make(chan struct{}, 2)
+			// Cycles run 150ms apart, so the cycle after the lease runs out
+			// comes up to 100ms later. IsLeader must not wait for it.
+			elector, store := newCountingElector(t, nil, ElectorConfig{
+				FrequentInterval: 150 * time.Millisecond, LeaderTimeout: leaderTimeout,
+				OnAcquireLeadership: func(context.Context) error { acquired <- struct{}{}; return nil },
+				OnLoseLeadership:    func(context.Context) error { lost <- struct{}{}; return nil },
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := elector.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = elector.Stop() }()
+			<-acquired
+
+			switch failure {
+			case "failed renewals":
+				store.failPuts.Store(true)
+			case "failed reads":
+				store.failGets.Store(true)
+			case "hung storage":
+				store.hang.Store(true)
+			}
+
+			// Let any write already under way finish. The lease then runs
+			// out LeaderTimeout after the last successful write started.
+			time.Sleep(20 * time.Millisecond)
+			leaseEnd := time.Unix(0, store.lastPut.Load()).Add(leaderTimeout + 10*time.Millisecond)
+			for time.Now().Before(leaseEnd) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if elector.IsLeader() || elector.GetLeadershipStatus().IsLeader {
+				t.Fatal("still counted as leader after the lease ran out")
+			}
+			select {
+			case <-lost:
+			case <-time.After(time.Second):
+				t.Fatal("OnLoseLeadership didn't run after the lease ran out")
+			}
+
+			store.failPuts.Store(false)
+			store.failGets.Store(false)
+			store.hang.Store(false)
+			select {
+			case <-acquired:
+			case <-time.After(time.Second):
+				t.Fatal("OnAcquireLeadership didn't run when taking leadership back")
+			}
+			if !elector.IsLeader() {
+				t.Fatal("should be leader again once storage recovers")
+			}
+		})
+	}
+}
+
+// TestReclaimOwnRecordRunsAcquireHook checks that a server that finds its
+// own active record without being leader, as after a quick restart, runs
+// OnAcquireLeadership when it takes leadership back.
+func TestReclaimOwnRecordRunsAcquireHook(t *testing.T) {
+	acquired := 0
+	elector, _ := newCountingElector(t,
+		&LeaderRecord{LeaderID: "server-1", LeaderAddr: "localhost:8443", LastUpdated: time.Now()},
+		ElectorConfig{OnAcquireLeadership: func(context.Context) error { acquired++; return nil }})
+	elector.performElectionCycle(context.Background(), false)
+	if !elector.IsLeader() || acquired != 1 {
+		t.Fatalf("got IsLeader %v and %d acquire hook calls, want true and 1", elector.IsLeader(), acquired)
 	}
 }

@@ -32,7 +32,7 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
 
 4. **Remaining a leader**: 
    - Leaders continuously update their timestamp in object storage every (configurable) interval
-   - Failed updates (after configurable retries/timeout) result in automatic leadership resignation
+   - If updates keep failing, the leader steps down (`IsLeader()` returns false and `OnLoseLeadership` runs) once `LeaderTimeout` has passed since its last successful update, which is when other instances may take over
 
 5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, then resigns so another instance can take over without waiting for the timeout.
 
@@ -134,11 +134,19 @@ Pass the storage implementation as `Storage` in `S3ElectorOptions` (required).
 
 Callbacks should return promptly when their `ctx` is cancelled. Don't call `Stop()` from a callback, as it will hang; use `go elector.Stop()` instead.
 
+### Clock Synchronization
+
+S3lect relies on instances' clocks agreeing. The leader writes `lastUpdated` using its own clock, and other instances compare it with their own clocks to decide whether the leader has timed out. The leader stops counting itself as leader `LeaderTimeout` after its last successful update, measured on its own clock.
+
+If an instance's clock runs ahead of the leader's by some amount, it treats the leader as timed out that much early, and can take over while the old leader still counts itself as leader. Conditional writes mean only one instance ever holds the lockfile, but both may run leader-only work for that long. If an instance's clock runs behind, failover is delayed by the same amount.
+
+Run clock synchronization (such as NTP or chrony, or your cloud provider's time service) on every instance, and keep clock skew well below `LeaderTimeout`.
+
 ## Operational Characteristics
 
 - **Failover time**: after a leader crashes, with the defaults, 15-20 seconds in peer mode (`LeaderTimeout` plus up to one `FrequentInterval`) and 15-45 seconds without it (plus up to one `InfrequentInterval`); one check interval after a leader resigns
 - **Scalability**: Follower count doesn't significantly impact leader object storage operations in peer mode
-- **Dependencies**: Only requires object storage and standard HTTP client
+- **Dependencies**: Only requires object storage, standard HTTP client, and synchronized clocks (see [Clock Synchronization](#clock-synchronization))
 
 ## License
 
