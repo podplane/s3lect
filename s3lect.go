@@ -33,7 +33,8 @@ type S3Elector struct {
 	lastCheckTime     time.Time
 	consecutiveFails  int
 	started           bool
-	done              chan struct{}
+	cancelLoop        context.CancelFunc
+	loopDone          chan struct{}
 	leadershipChan    chan bool
 	electionCycleDone chan struct{}
 }
@@ -78,7 +79,6 @@ func NewS3Elector(opts S3ElectorOptions) (*S3Elector, error) {
 		config:            opts.Config,
 		storage:           opts.Storage,
 		logger:            opts.Logger,
-		done:              make(chan struct{}),
 		leadershipChan:    make(chan bool, 1),
 		electionCycleDone: make(chan struct{}),
 	}, nil
@@ -96,8 +96,15 @@ func (e *S3Elector) Start(ctx context.Context) error {
 	e.started = true
 	e.logger.Info("Starting leader election", "lockfilePath", e.config.LockfilePath, "serverID", e.config.ServerID, "serverAddr", e.config.ServerAddr)
 
-	// Start the election loop
-	go e.electionLoop(ctx)
+	// Start the election loop. Stop cancels its context, which also cancels
+	// any storage call or hook that's running at the time.
+	ctx, e.cancelLoop = context.WithCancel(ctx)
+	loopDone := make(chan struct{})
+	e.loopDone = loopDone
+	go func() {
+		defer close(loopDone)
+		e.electionLoop(ctx)
+	}()
 
 	return nil
 }
@@ -105,22 +112,36 @@ func (e *S3Elector) Start(ctx context.Context) error {
 // Stop stops the leader election process
 func (e *S3Elector) Stop() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if !e.started {
+		e.mu.Unlock()
 		return nil
 	}
 
 	e.logger.Info("Stopping leader election", "lockfilePath", e.config.LockfilePath)
-	close(e.done)
 	e.started = false
+	// Stop counting as leader straight away, so callers stop doing leader-only
+	// work. Cancelling under the lock means a running cycle either set
+	// isLeader before this point, or will see the cancellation and won't.
+	wasLeader := e.isLeader
+	e.isLeader = false
+	e.cancelLoop()
+	loopDone := e.loopDone
+	e.mu.Unlock()
 
-	// If we were the leader, try to clean up our lock
-	if e.isLeader {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		e.resignLeadership(ctx)
+	if wasLeader {
+		e.notifyLeadershipChange(false)
 	}
+
+	// Wait for any cycle that's already running to finish. Otherwise it could
+	// see our resigned record as an inactive leader and claim it again, or
+	// still be running OnAcquireLeadership when we call OnLoseLeadership.
+	// The cancellation above should make this quick. We don't hold the lock
+	// while waiting or resigning, so IsLeader and other readers aren't blocked.
+	<-loopDone
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	e.resignLeadership(ctx, wasLeader)
 
 	return nil
 }
@@ -218,9 +239,6 @@ func (e *S3Elector) electionLoop(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			e.logger.Info("Election loop stopped due to context cancellation")
-			return
-		case <-e.done:
 			e.logger.Info("Election loop stopped")
 			return
 		case <-ticker.C:
@@ -299,7 +317,9 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 			}
 
 			e.mu.Lock()
-			if !e.isLeader {
+			// A cancelled context means Stop has started, so don't take leadership
+			// back. Stop resigns the record once this cycle finishes.
+			if !e.isLeader && ctx.Err() == nil {
 				e.isLeader = true
 				e.logger.Info("Confirmed leadership")
 				e.notifyLeadershipChange(true)
@@ -339,21 +359,19 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 		e.logger.Info("Leader appears inactive", "leaderID", leaderRecord.LeaderID, "timeSinceUpdate", timeSinceUpdate)
 	}
 
-	// Cache wasLeader state for use after attemptLeadership
-	e.mu.RLock()
-	wasLeader := e.isLeader
-	e.mu.RUnlock()
-
 	// Step 3: No active leader, attempt to become leader
 	if err := e.attemptLeadership(ctx, lockKey, leaderRecord); err != nil {
 		e.logger.Warn("Failed to acquire leadership", "error", err)
 		e.incrementFailureCount()
 
-		// If we thought we were leader but failed to update, we're no longer leader
+		// If we thought we were leader but failed to update, we're no longer
+		// leader. Check under the lock, as Stop may have already stepped down
+		// and will call the hook itself.
+		e.mu.Lock()
+		wasLeader := e.isLeader
+		e.isLeader = false
+		e.mu.Unlock()
 		if wasLeader {
-			e.mu.Lock()
-			e.isLeader = false
-			e.mu.Unlock()
 			e.logger.Info("Lost leadership due to update failure")
 
 			// Call OnLoseLeadership hook
@@ -370,7 +388,8 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 
 	// Successfully became/remained leader
 	e.mu.Lock()
-	becameLeader := !e.isLeader
+	// As above, don't take leadership if Stop has started.
+	becameLeader := !e.isLeader && ctx.Err() == nil
 	if becameLeader {
 		e.isLeader = true
 		e.lastElectionTime = now
@@ -389,14 +408,16 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 			if err := e.config.OnAcquireLeadership(ctx); err != nil {
 				e.logger.Error("OnAcquireLeadership hook failed, resigning leadership", "error", err)
 
-				// Resign leadership immediately
+				// Resign leadership immediately. If Stop has already stepped
+				// down, it calls OnLoseLeadership itself.
 				e.mu.Lock()
+				wasLeader := e.isLeader
 				e.isLeader = false
 				e.lastElectionTime = time.Time{}
 				e.mu.Unlock()
 
 				// Call OnLoseLeadership to clean up
-				if e.config.OnLoseLeadership != nil {
+				if wasLeader && e.config.OnLoseLeadership != nil {
 					if cleanupErr := e.config.OnLoseLeadership(ctx); cleanupErr != nil {
 						e.logger.Warn("OnLoseLeadership hook failed during resignation cleanup", "error", cleanupErr)
 					}
@@ -418,7 +439,13 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 			}
 		}
 
-		e.notifyLeadershipChange(true)
+		// Skip the notification if Stop stepped down while the hook ran, so
+		// it doesn't arrive after Stop's "false".
+		e.mu.Lock()
+		if e.isLeader {
+			e.notifyLeadershipChange(true)
+		}
+		e.mu.Unlock()
 	}
 }
 
@@ -471,11 +498,14 @@ func (e *S3Elector) attemptLeadership(ctx context.Context, key string, currentRe
 }
 
 // resignLeadership attempts to resign from leadership
-func (e *S3Elector) resignLeadership(ctx context.Context) {
+// wasLeader says whether this server was leader, and so still owes an
+// OnLoseLeadership call. The record is checked either way, as an election
+// cycle may have claimed it just as Stop began, without becoming leader.
+func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	lockKey := e.config.LockfilePath
 
 	// Call OnLoseLeadership hook first
-	if e.config.OnLoseLeadership != nil {
+	if wasLeader && e.config.OnLoseLeadership != nil {
 		if err := e.config.OnLoseLeadership(ctx); err != nil {
 			e.logger.Warn("OnLoseLeadership hook failed during resignation", "error", err)
 		}
@@ -495,9 +525,11 @@ func (e *S3Elector) resignLeadership(ctx context.Context) {
 		return
 	}
 
-	// Check that the current leader in the record is this server
-	if record.LeaderID != e.config.ServerID {
-		e.logger.Warn("Failed to resign from leadership - no longer the current leader")
+	// Only resign a record that names this server and isn't already resigned
+	if record == nil || record.LeaderID != e.config.ServerID || record.LastUpdated.IsZero() {
+		if wasLeader {
+			e.logger.Warn("Failed to resign from leadership - no longer the current leader")
+		}
 		return
 	}
 

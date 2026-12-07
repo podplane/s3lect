@@ -16,10 +16,13 @@ type Elector interface {
 	// Start begins the leader election process
 	Start(ctx context.Context) error
 
-	// Stop stops the leader election process. If this instance is the leader,
-	// Stop runs OnLoseLeadership and then gives up the lock, which can take
-	// up to 5s for the hook plus one FrequentInterval. Other calls on the
-	// elector, including IsLeader, block until Stop returns.
+	// Stop stops the leader election process. IsLeader returns false as soon
+	// as Stop is called. Stop then cancels the context of any election check
+	// that's running (including a running hook) and waits for it to finish.
+	// Finally, if this instance was the leader, it runs OnLoseLeadership and
+	// gives up the lock, which can take up to 5s for the hook plus one
+	// FrequentInterval. Don't call Stop from a hook, as it would wait for
+	// itself forever; use `go elector.Stop()` instead.
 	Stop() error
 
 	// IsLeader returns true if this instance is currently the leader
@@ -101,6 +104,9 @@ type ElectorConfig struct {
 	// OnLoseLeadership is called after losing leadership.
 	// Errors are logged but do not prevent leadership transition (best effort cleanup).
 	// This is useful for detaching network interfaces or stopping leader-only services.
+	// Hooks should return promptly once ctx is cancelled, because Stop waits
+	// for a running hook before it finishes. Hooks must not call Stop directly
+	// (see Stop). OnLoseLeadership only runs after OnAcquireLeadership returns.
 	OnLoseLeadership func(ctx context.Context) error
 }
 

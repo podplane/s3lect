@@ -34,6 +34,8 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
    - Leaders continuously update their timestamp in object storage every (configurable) interval
    - Failed updates (after configurable retries/timeout) result in automatic leadership resignation
 
+5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, then resigns so another instance can take over without waiting for the timeout.
+
 ### Dual-Interval System
 
 S3lect operates in two intervals, and the latter interval can use two different modes to balance cost and performance:
@@ -68,6 +70,8 @@ e.g.
   "lastUpdated": "2024-10-27T10:30:45Z"
 }
 ```
+
+A zero `lastUpdated` (`0001-01-01T00:00:00Z`) means the leader resigned.
 
 ### Peer Communication Protocol
 
@@ -105,6 +109,8 @@ S3lect is configured through the `ElectorConfig` structure:
 - **PeerMode**: Enable HTTP-based leader health checks (default: false)
 - **PeerHealthPath**: HTTP path for the peer leader health check endpoint (default: "/health/leadership")
 - **PeerTimeout**: Timeout for peer health check requests (default: 3s)
+- **PeerCACert**: CA certificate for validating peers' HTTPS certificates
+- **OnAcquireLeadership** / **OnLoseLeadership**: Leadership callbacks (see below)
 
 ## Integration Requirements
 
@@ -114,12 +120,14 @@ S3lect requires a storage implementation providing:
 - `Get(ctx, key)` - Read object and return it with its ETag
 - `PutIfMatch(ctx, key, data, etag)` - Conditional put operation (using ETag from `Get`)
 
-S3lect accepts the storage implementation as a parameter in the `ElectorConfig` structure,
-and if not specified it falls back to the S3 implementation in the AWS SDK for Go v2.
+Pass the storage implementation as `Storage` in `S3ElectorOptions` (required).
 
 ### Leadership Callbacks
 
-Applications can register callbacks to receive leadership change notifications, enabling immediate response to election events.
+- **OnAcquireLeadership** runs after becoming leader. If it returns an error, the instance resigns.
+- **OnLoseLeadership** runs after losing leadership, always after `OnAcquireLeadership` has returned.
+
+Callbacks should return promptly when their `ctx` is cancelled. Don't call `Stop()` from a callback, as it will hang; use `go elector.Stop()` instead.
 
 ## Operational Characteristics
 

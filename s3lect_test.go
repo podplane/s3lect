@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -130,7 +131,7 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			elector.resignLeadership(hookCtx)
+			elector.resignLeadership(hookCtx, true)
 			if storageCtx == nil {
 				t.Fatal("resignation never read the leader record")
 			}
@@ -160,6 +161,191 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 				t.Fatalf("another owner's record was changed: %+v", result)
 			}
 		})
+	}
+}
+
+// TestStopWaitsForElectionCycle checks that an election cycle already running
+// when Stop is called can't claim leadership again after Stop has resigned.
+func TestStopWaitsForElectionCycle(t *testing.T) {
+	store, err := NewMockStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "leader.json"
+
+	// Once armed, the next read made by an election cycle pauses until released.
+	var armed atomic.Bool
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	observed := &resignationStorage{
+		Storage: store,
+		beforeGet: func(context.Context) {
+			if armed.CompareAndSwap(true, false) {
+				close(paused)
+				<-release
+			}
+		},
+		beforePut: func(context.Context, string) {},
+	}
+	elector, err := NewS3Elector(S3ElectorOptions{
+		Storage: observed,
+		Config: &ElectorConfig{
+			LockfilePath: key, ServerID: "server-1", ServerAddr: "localhost:8443",
+			FrequentInterval: 20 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := elector.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := elector.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pause the next cycle partway through, then stop while it's paused.
+	armed.Store(true)
+	select {
+	case <-paused:
+	case <-ctx.Done():
+		t.Fatal("election cycle never read the leader record")
+	}
+	elector.mu.RLock()
+	cycleDone := elector.electionCycleDone
+	elector.mu.RUnlock()
+
+	stopped := make(chan struct{})
+	go func() {
+		_ = elector.Stop()
+		close(stopped)
+	}()
+	// Give Stop time to resign if it doesn't wait for the cycle, then let the
+	// paused cycle carry on.
+	select {
+	case <-stopped:
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	for _, ch := range []chan struct{}{stopped, cycleDone} {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatal("Stop or the paused election cycle never finished")
+		}
+	}
+
+	data, _, err := store.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record LeaderRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	if !record.LastUpdated.IsZero() {
+		t.Fatalf("leadership was claimed again after Stop resigned: %+v", record)
+	}
+}
+
+// TestStopDuringAcquireHook checks what happens when Stop is called while
+// OnAcquireLeadership is still running: IsLeader turns false straight away,
+// the hook's context is cancelled, OnLoseLeadership runs once and only after
+// the acquire hook returns, and the record ends up resigned.
+func TestStopDuringAcquireHook(t *testing.T) {
+	store, err := NewMockStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "leader.json"
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var events []string
+	var acquireCtxErr error
+	elector, err := NewS3Elector(S3ElectorOptions{
+		Storage: store,
+		Config: &ElectorConfig{
+			LockfilePath: key, ServerID: "server-1", ServerAddr: "localhost:8443",
+			FrequentInterval: 20 * time.Millisecond,
+			// This hook ignores cancellation, so the test controls when it returns.
+			OnAcquireLeadership: func(ctx context.Context) error {
+				close(entered)
+				<-release
+				acquireCtxErr = ctx.Err()
+				events = append(events, "acquire")
+				return nil
+			},
+			OnLoseLeadership: func(context.Context) error {
+				events = append(events, "lose")
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := elector.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("OnAcquireLeadership was never called")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		_ = elector.Stop()
+		close(stopped)
+	}()
+	for elector.IsLeader() {
+		if ctx.Err() != nil {
+			t.Fatal("IsLeader still true after Stop was called")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while OnAcquireLeadership was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("Stop never returned")
+	}
+
+	if !errors.Is(acquireCtxErr, context.Canceled) {
+		t.Errorf("OnAcquireLeadership context wasn't cancelled by Stop: %v", acquireCtxErr)
+	}
+	if len(events) != 2 || events[0] != "acquire" || events[1] != "lose" {
+		t.Errorf("got hook calls %v, want [acquire lose]", events)
+	}
+	select {
+	case isLeader := <-elector.leadershipChan:
+		if isLeader {
+			t.Error("last leadership notification was true, want false")
+		}
+	default:
+		t.Error("Stop didn't send a leadership notification")
+	}
+	data, _, err := store.Get(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record LeaderRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.LeaderID != "server-1" || !record.LastUpdated.IsZero() {
+		t.Errorf("record not resigned after Stop: %+v", record)
 	}
 }
 
