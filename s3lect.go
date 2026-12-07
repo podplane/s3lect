@@ -716,23 +716,19 @@ func (e *S3Elector) performPeerHealthCheck(ctx context.Context, cfg *ElectorConf
 	return &leaderRecord, nil
 }
 
-// retryOperation performs an operation with retry logic (immediate, immediate, 1s delay)
+// retryOperation performs an operation with retry logic (immediate, 100ms delay, 1s delay)
 func (e *S3Elector) retryOperation(ctx context.Context, operation func() (*LeaderRecord, error)) (*LeaderRecord, error) {
-	// Attempt 1
-	if result, err := operation(); err == nil {
-		return result, nil
+	result, err := operation()
+	for _, delay := range []time.Duration{100 * time.Millisecond, time.Second} {
+		if err == nil {
+			return result, nil
+		}
+		select {
+		case <-time.After(delay):
+			result, err = operation()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-
-	// Attempt 2 (immediate)
-	if result, err := operation(); err == nil {
-		return result, nil
-	}
-
-	// Attempt 3 (after 1s delay)
-	select {
-	case <-time.After(1 * time.Second):
-		return operation()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	return result, err
 }
