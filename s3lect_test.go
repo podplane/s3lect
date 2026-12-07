@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -154,11 +155,48 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 				t.Fatal(err)
 			}
 			if scenario == "owned" {
-				if result.LeaderID != "server-1" || !result.LastUpdated.IsZero() {
+				if result.LeaderID != "server-1" || !result.LastUpdated.Equal(record.LastUpdated) || result.ResignedAt == nil {
 					t.Fatalf("owned record not resigned: %+v", result)
 				}
 			} else if result.LeaderID != "server-2" || !result.LastUpdated.Equal(record.LastUpdated) {
 				t.Fatalf("another owner's record was changed: %+v", result)
+			}
+		})
+	}
+}
+
+// TestResignedAtTakeover checks that a record marked with resignedAt is taken
+// over straight away, even when its lastUpdated is still recent.
+func TestResignedAtTakeover(t *testing.T) {
+	for _, resigned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resigned=%v", resigned), func(t *testing.T) {
+			store, err := NewMockStorage(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			const key = "leader.json"
+			now := time.Now()
+			record := LeaderRecord{LeaderID: "server-2", LastUpdated: now}
+			if resigned {
+				record.ResignedAt = &now
+			}
+			data, err := json.Marshal(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.PutIfMatch(context.Background(), key, data, ""); err != nil {
+				t.Fatal(err)
+			}
+			elector, err := NewS3Elector(S3ElectorOptions{
+				Storage: store,
+				Config:  &ElectorConfig{LockfilePath: key, ServerID: "server-1", ServerAddr: "localhost:8443"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			elector.performElectionCycle(context.Background())
+			if elector.IsLeader() != resigned {
+				t.Fatalf("got IsLeader %v, want %v", elector.IsLeader(), resigned)
 			}
 		})
 	}
@@ -245,7 +283,7 @@ func TestStopWaitsForElectionCycle(t *testing.T) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		t.Fatal(err)
 	}
-	if !record.LastUpdated.IsZero() {
+	if record.ResignedAt == nil {
 		t.Fatalf("leadership was claimed again after Stop resigned: %+v", record)
 	}
 }
@@ -344,7 +382,7 @@ func TestStopDuringAcquireHook(t *testing.T) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		t.Fatal(err)
 	}
-	if record.LeaderID != "server-1" || !record.LastUpdated.IsZero() {
+	if record.LeaderID != "server-1" || record.ResignedAt == nil {
 		t.Errorf("record not resigned after Stop: %+v", record)
 	}
 }

@@ -71,7 +71,7 @@ e.g.
 }
 ```
 
-A zero `lastUpdated` (`0001-01-01T00:00:00Z`) means the leader resigned.
+When a leader resigns, it adds a `resignedAt` timestamp so others can take over straight away.
 
 ### Peer Communication Protocol
 

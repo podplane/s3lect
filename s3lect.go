@@ -44,7 +44,14 @@ type LeaderRecord struct {
 	LeaderID    string               `json:"leaderID,omitempty"`
 	LeaderAddr  string               `json:"leaderAddr,omitempty"`
 	LastUpdated time.Time            `json:"lastUpdated"`
+	ResignedAt  *time.Time           `json:"resignedAt,omitempty"`
 	Metadata    LeaderRecordMetadata `json:"-"`
+}
+
+// resigned reports whether the leader in this record has resigned. Versions
+// before v1.1.0 mark resignation only by zeroing LastUpdated.
+func (r *LeaderRecord) resigned() bool {
+	return r.ResignedAt != nil || r.LastUpdated.IsZero()
 }
 
 // LeaderRecordMetadata represents the S3 metadata of the LeaderRecord file
@@ -307,9 +314,10 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 		e.mu.Unlock()
 
 		timeSinceUpdate := now.Sub(leaderRecord.LastUpdated)
+		leaderActive := !leaderRecord.resigned() && timeSinceUpdate < e.config.LeaderTimeout
 
 		// If the leader is still active and it's us, update our record
-		if leaderRecord.LeaderID == e.config.ServerID && timeSinceUpdate < e.config.LeaderTimeout {
+		if leaderRecord.LeaderID == e.config.ServerID && leaderActive {
 			if err := e.updateLeaderRecord(ctx, lockKey, e.config.ServerID, leaderRecord.Metadata.ETag); err != nil {
 				e.logger.Error("Failed to update leader record", "error", err)
 				e.incrementFailureCount()
@@ -330,7 +338,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 		}
 
 		// If the leader is still active but not us, we're a follower
-		if timeSinceUpdate < e.config.LeaderTimeout {
+		if leaderActive {
 			var shouldCallHook bool
 
 			e.mu.Lock()
@@ -416,25 +424,8 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 				e.lastElectionTime = time.Time{}
 				e.mu.Unlock()
 
-				// Call OnLoseLeadership to clean up
-				if wasLeader && e.config.OnLoseLeadership != nil {
-					if cleanupErr := e.config.OnLoseLeadership(ctx); cleanupErr != nil {
-						e.logger.Warn("OnLoseLeadership hook failed during resignation cleanup", "error", cleanupErr)
-					}
-				}
-
-				// Mark leader record as resigned to allow others to take over
-				record, readErr := e.readLeaderRecord(ctx, lockKey)
-				if readErr == nil && record != nil && record.LeaderID == e.config.ServerID {
-					record.LastUpdated = time.Time{}
-					data, marshalErr := json.Marshal(record)
-					if marshalErr == nil {
-						if putErr := e.storage.PutIfMatch(ctx, lockKey, data, record.Metadata.ETag); putErr != nil {
-							e.logger.Warn("Failed to update leader record during resignation", "error", putErr)
-						}
-					}
-				}
-
+				// Clean up and mark the record resigned so others can take over
+				e.resignLeadership(ctx, wasLeader)
 				return
 			}
 		}
@@ -526,15 +517,18 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	}
 
 	// Only resign a record that names this server and isn't already resigned
-	if record == nil || record.LeaderID != e.config.ServerID || record.LastUpdated.IsZero() {
+	if record == nil || record.LeaderID != e.config.ServerID || record.resigned() {
 		if wasLeader {
 			e.logger.Warn("Failed to resign from leadership - no longer the current leader")
 		}
 		return
 	}
 
-	// Mark as resigned by setting timestamp to zero
-	record.LastUpdated = time.Time{}
+	// Mark as resigned. Versions before v1.1.0 don't know about ResignedAt,
+	// so they wait for LeaderTimeout instead, as if this leader had stopped
+	// responding.
+	resignedAt := time.Now()
+	record.ResignedAt = &resignedAt
 	data, err := json.Marshal(record)
 	if err != nil {
 		e.logger.Warn("Failed to marshal resignation record", "error", err)
