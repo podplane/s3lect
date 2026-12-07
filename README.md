@@ -11,7 +11,7 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
 ## Key Features
 
 - **Object-storage-based coordination**: No additional infrastructure required beyond S3/object storage
-- **Dual-interval optimization**: Frequent polling during transitions, infrequent or peer-polling during stable periods
+- **Two polling modes**: Frequent + infrequent storage polling, or peer mode with HTTPS checks to the leader while it's stable
 - **Peer communication mode**: Optional HTTP-based leader health checks to minimize storage reads during polling
 - **Configurable timeouts**: Tunable leader detection and failover timing
 - **Simple retry logic**: Built-in resilience to transient failures such as networking errors
@@ -36,22 +36,23 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
 
 5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, then resigns so another instance can take over without waiting for the timeout.
 
-### Dual-Interval System
+### Polling Modes
 
-S3lect operates in two intervals, and the latter interval can use two different modes to balance cost and performance:
+Followers check on the leader in one of the two modes below. The leader itself always renews its record every `FrequentInterval` (default: 5 seconds), which must be less than `LeaderTimeout`. A leader that resigns marks its record as such, so the next check takes over straight away.
 
-**Frequent Interval (default: 5 seconds)**
-- Used during leadership transitions and instability
-- All instances poll object storage directly every X seconds for leader status
-- Ensures fast failover detection (i.e. 11-15 seconds typical)
-- Automatically engaged when peer communication fails
+**Frequent + Infrequent (default)**
+- Followers always read object storage directly
+- Every `FrequentInterval` (default: 5 seconds) during transitions: when there's no leader, the leader looks stale, or a read or claim fails
+- Every `InfrequentInterval` (default: 30 seconds) once they've found an active leader
+- Fewer storage reads, at the cost of slower failover: a follower can take up to `LeaderTimeout + InfrequentInterval` to notice a leader that stopped without resigning (about 45 seconds with the defaults)
+- Set `InfrequentInterval` equal to `FrequentInterval` for the fastest failover
 
-**Infrequent Interval (default: 30 seconds)**  
-- Used during stable periods with established leadership
-- Reduces object storage operations significantly
-- Two sub-modes available:
-  - **Object Storage Mode**: Standard object storage polling at reduced frequency: all instances poll storage directly every Y seconds for leadership status
-  - **Peer Mode**: Followers check leader health via leader's HTTP API, and fallback to polling storage on failure/timeout
+**Peer Mode (recommended when instances can reach each other)**
+- During transitions, followers read object storage every `FrequentInterval`, as above
+- Once they've found an active leader, followers check its health via its HTTPS API every `FrequentInterval` instead of reading storage (see [Peer Communication Protocol](#peer-communication-protocol))
+- If a peer check fails, followers read storage straight away and go back to transitions
+- No storage reads while the leader is healthy, and fast failover (about `LeaderTimeout + FrequentInterval`, 20 seconds with the defaults)
+- `InfrequentInterval` isn't used
 
 ### Object Storage File Format
 
@@ -75,24 +76,26 @@ When a leader resigns, it adds a `resignedAt` timestamp so others can take over 
 
 ### Peer Communication Protocol
 
-When peer mode is enabled, followers in infrequent interval will:
+When peer mode is enabled, followers that have found an active leader will, every `FrequentInterval`:
 
 1. **Attempt peer health check**: HTTPS GET to `https://{leaderAddr}{peerHealthPath}` using cached leader address (default peer health path: `/health/leadership`)
-2. **On success**: Use the leader data from peer response, skip storage read entirely, continue infrequent polling  
-3. **On failure**: Fall back to storage read to get current leader info, switch to frequent interval with direct storage polling
+2. **On success**: Use the leader data from peer response, skip storage read entirely, continue peer checks  
+3. **On failure**: Fall back to storage read to get current leader info, switch to frequent interval with direct storage polling, and return to peer checks once a storage read finds the leader again
 
-The peer health endpoint returns the same JSON document as stored in object storage (as described in the previous section above).
+The peer health endpoint returns the same JSON fields as the object storage record (as described in the previous section above), with `lastUpdated` set to the time of the response.
 
 * We have opted to use a JSON HTTP API instead of gRPC or alternative for simplicity and parity with the object storage lockfile format
 
 ### Resilience and Retry Logic
 
-All network operations (object storage and peer communication) include automatic retry:
+Peer health checks retry automatically:
 
 1. **Immediate attempt**
 2. **100ms delayed retry** on failure
 3. **1-second delayed retry** on second failure
-4. **Give up** and continue with election logic
+4. **Give up** and fall back to reading object storage
+
+Object storage calls aren't retried within a cycle; a failed call switches to the frequent interval, so the next attempt comes one `FrequentInterval` later.
 
 This provides resilience against transient network issues while maintaining responsive failover timing.
 
@@ -103,14 +106,16 @@ S3lect is configured through the `ElectorConfig` structure:
 - **LockfilePath**: object storage key/path for the leader lockfile (e.g., "leader/my-group.json")
 - **ServerID**: Unique identifier for this instance
 - **ServerAddr**: Network address for peer communication (e.g., "10.0.1.42:8443")
-- **FrequentInterval**: Polling interval during transitions (default: 5s)
-- **InfrequentInterval**: Polling interval during stable periods (default: 30s)  
+- **FrequentInterval**: Leader renewal interval, and follower polling interval during transitions (default: 5s). Must be less than LeaderTimeout
+- **InfrequentInterval**: Follower storage polling interval once a leader is established, when peer mode is off (default: 30s). Must be at least FrequentInterval
 - **LeaderTimeout**: Time before considering leader failed (default: 15s)
 - **PeerMode**: Enable HTTP-based leader health checks (default: false)
 - **PeerHealthPath**: HTTP path for the peer leader health check endpoint (default: "/health/leadership")
 - **PeerTimeout**: Timeout for peer health check requests (default: 3s)
 - **PeerCACert**: CA certificate for validating peers' HTTPS certificates
 - **OnAcquireLeadership** / **OnLoseLeadership**: Leadership callbacks (see below)
+
+`UpdateConfig()` applies new settings to a running elector, and new intervals take effect straight away. `LockfilePath` and `ServerID` can't change while the elector is running.
 
 ## Integration Requirements
 
@@ -131,7 +136,7 @@ Callbacks should return promptly when their `ctx` is cancelled. Don't call `Stop
 
 ## Operational Characteristics
 
-- **Failover time**: 11-15 seconds typical, up to 30 seconds worst-case
+- **Failover time**: after a leader crashes, with the defaults, 15-20 seconds in peer mode (`LeaderTimeout` plus up to one `FrequentInterval`) and 15-45 seconds without it (plus up to one `InfrequentInterval`); one check interval after a leader resigns
 - **Scalability**: Follower count doesn't significantly impact leader object storage operations in peer mode
 - **Dependencies**: Only requires object storage and standard HTTP client
 

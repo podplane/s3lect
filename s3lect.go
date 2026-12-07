@@ -37,6 +37,9 @@ type S3Elector struct {
 	loopDone          chan struct{}
 	leadershipChan    chan bool
 	electionCycleDone chan struct{}
+	// configChanged wakes the election loop so it reschedules with the
+	// intervals from UpdateConfig.
+	configChanged chan struct{}
 }
 
 // LeaderRecord represents the leader information stored in S3
@@ -88,6 +91,7 @@ func NewS3Elector(opts S3ElectorOptions) (*S3Elector, error) {
 		logger:            opts.Logger,
 		leadershipChan:    make(chan bool, 1),
 		electionCycleDone: make(chan struct{}),
+		configChanged:     make(chan struct{}, 1),
 	}, nil
 }
 
@@ -236,26 +240,54 @@ func (e *S3Elector) GetLeadershipStatus() *LeadershipStatus {
 
 // electionLoop runs the main leader election loop
 func (e *S3Elector) electionLoop(ctx context.Context) {
-	// Start with frequent interval
-	ticker := time.NewTicker(e.config.FrequentInterval)
-	defer ticker.Stop()
-
-	// Perform initial election check
-	e.performElectionCycle(ctx)
+	// Run the first cycle straight away, in frequent mode
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	stable := false
+	var lastCycle time.Time
 
 	for {
 		select {
 		case <-ctx.Done():
 			e.logger.Info("Election loop stopped")
 			return
-		case <-ticker.C:
-			e.performElectionCycle(ctx)
+		case <-e.configChanged:
+			// Reschedule below with the new intervals
+		case <-timer.C:
+			lastCycle = time.Now()
+			stable = e.performElectionCycle(ctx, stable)
 		}
+
+		// Count the interval from when the last cycle started, so slow storage
+		// calls don't stretch it. An overdue cycle runs straight away. In peer
+		// mode stable cycles don't read storage, so waiting longer would only
+		// slow failover.
+		cfg := e.currentConfig()
+		interval := cfg.FrequentInterval
+		if stable && !cfg.PeerMode {
+			interval = cfg.InfrequentInterval
+		}
+		timer.Reset(time.Until(lastCycle.Add(interval)))
 	}
 }
 
-// performElectionCycle performs one cycle of the election algorithm
-func (e *S3Elector) performElectionCycle(ctx context.Context) {
+// currentConfig returns the config in use. UpdateConfig and EnablePeerMode
+// replace e.config instead of changing it, so callers can read the result
+// without holding the lock.
+func (e *S3Elector) currentConfig() *ElectorConfig {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.config
+}
+
+// performElectionCycle performs one cycle of the election algorithm. stable
+// says whether the last cycle found another server leading, which lets a
+// peer-mode follower ask that leader instead of reading storage. It returns
+// whether this cycle found that, so the next one can ask the leader in peer
+// mode, or otherwise wait InfrequentInterval.
+// Leaders always return false: they must renew their record every
+// FrequentInterval, before LeaderTimeout runs out.
+func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool {
 	defer func() {
 		e.mu.Lock()
 		e.lastCheckTime = time.Now()
@@ -267,22 +299,23 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 		e.mu.Unlock()
 	}()
 
-	lockKey := e.config.LockfilePath
-
 	e.mu.RLock()
+	cfg := e.config
 	isLeader := e.isLeader
 	cachedLeaderAddr := e.currentLeaderAddr
 	e.mu.RUnlock()
+	lockKey := cfg.LockfilePath
 
-	e.logger.Debug("Performing election cycle", "lockKey", lockKey, "isLeader", isLeader)
+	e.logger.Debug("Performing election cycle", "lockKey", lockKey, "isLeader", isLeader, "stable", stable)
 
 	var leaderRecord *LeaderRecord
 	var err error
+	peerFailed := false
 
-	// Try peer communication first for followers in peer mode
-	if !isLeader && e.config.PeerMode && cachedLeaderAddr != "" {
+	// Stable followers in peer mode ask the leader instead of reading S3
+	if stable && !isLeader && cfg.PeerMode && cachedLeaderAddr != "" {
 		// Try peer health check using cached leader address
-		peerRecord, peerErr := e.tryPeerHealthCheck(ctx, cachedLeaderAddr)
+		peerRecord, peerErr := e.tryPeerHealthCheck(ctx, cfg, cachedLeaderAddr)
 		if peerErr == nil {
 			// Peer check succeeded, use peer data (no S3 read needed!)
 			leaderRecord = peerRecord
@@ -290,17 +323,18 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 		} else {
 			// Peer check failed, fall back to S3
 			e.logger.Debug("Peer health check failed, falling back to S3", "error", peerErr)
+			peerFailed = true
 			leaderRecord, err = e.readLeaderRecord(ctx, lockKey)
 		}
 	} else {
-		// Leaders, non-peer mode, or no cached address - always use S3
+		// Leaders, transitions, non-peer mode, or no cached address - use S3
 		leaderRecord, err = e.readLeaderRecord(ctx, lockKey)
 	}
 
 	if err != nil {
 		e.logger.Warn("Failed to read leader record", "error", err)
 		e.incrementFailureCount()
-		return
+		return false
 	}
 
 	now := time.Now()
@@ -314,14 +348,14 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 		e.mu.Unlock()
 
 		timeSinceUpdate := now.Sub(leaderRecord.LastUpdated)
-		leaderActive := !leaderRecord.resigned() && timeSinceUpdate < e.config.LeaderTimeout
+		leaderActive := !leaderRecord.resigned() && timeSinceUpdate < cfg.LeaderTimeout
 
 		// If the leader is still active and it's us, update our record
-		if leaderRecord.LeaderID == e.config.ServerID && leaderActive {
-			if err := e.updateLeaderRecord(ctx, lockKey, e.config.ServerID, leaderRecord.Metadata.ETag); err != nil {
+		if leaderRecord.LeaderID == cfg.ServerID && leaderActive {
+			if err := e.updateLeaderRecord(ctx, cfg, leaderRecord.Metadata.ETag); err != nil {
 				e.logger.Error("Failed to update leader record", "error", err)
 				e.incrementFailureCount()
-				return
+				return false
 			}
 
 			e.mu.Lock()
@@ -334,7 +368,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 			}
 			e.consecutiveFails = 0
 			e.mu.Unlock()
-			return
+			return false
 		}
 
 		// If the leader is still active but not us, we're a follower
@@ -353,22 +387,24 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 				e.logger.Info("Lost leadership", "currentLeader", leaderRecord.LeaderID)
 
 				// Call OnLoseLeadership hook (outside lock)
-				if e.config.OnLoseLeadership != nil {
-					if err := e.config.OnLoseLeadership(ctx); err != nil {
+				if cfg.OnLoseLeadership != nil {
+					if err := cfg.OnLoseLeadership(ctx); err != nil {
 						e.logger.Warn("OnLoseLeadership hook failed", "error", err)
 					}
 				}
 
 				e.notifyLeadershipChange(false)
 			}
-			return
+			// A failed peer check may mean the leader is going away, so read
+			// storage every FrequentInterval until a read finds it again.
+			return !peerFailed
 		}
 
 		e.logger.Info("Leader appears inactive", "leaderID", leaderRecord.LeaderID, "timeSinceUpdate", timeSinceUpdate)
 	}
 
 	// Step 3: No active leader, attempt to become leader
-	if err := e.attemptLeadership(ctx, lockKey, leaderRecord); err != nil {
+	if err := e.attemptLeadership(ctx, cfg, leaderRecord); err != nil {
 		e.logger.Warn("Failed to acquire leadership", "error", err)
 		e.incrementFailureCount()
 
@@ -383,15 +419,15 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 			e.logger.Info("Lost leadership due to update failure")
 
 			// Call OnLoseLeadership hook
-			if e.config.OnLoseLeadership != nil {
-				if err := e.config.OnLoseLeadership(ctx); err != nil {
+			if cfg.OnLoseLeadership != nil {
+				if err := cfg.OnLoseLeadership(ctx); err != nil {
 					e.logger.Warn("OnLoseLeadership hook failed", "error", err)
 				}
 			}
 
 			e.notifyLeadershipChange(false)
 		}
-		return
+		return false
 	}
 
 	// Successfully became/remained leader
@@ -402,18 +438,18 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 		e.isLeader = true
 		e.lastElectionTime = now
 	}
-	e.currentLeaderID = e.config.ServerID
-	e.currentLeaderAddr = e.config.ServerAddr
+	e.currentLeaderID = cfg.ServerID
+	e.currentLeaderAddr = cfg.ServerAddr
 	e.lastLeaderSeen = now
 	e.consecutiveFails = 0
 	e.mu.Unlock()
 
 	if becameLeader {
-		e.logger.Info("Acquired leadership", "lockfilePath", e.config.LockfilePath)
+		e.logger.Info("Acquired leadership", "lockfilePath", cfg.LockfilePath)
 
 		// Call OnAcquireLeadership hook
-		if e.config.OnAcquireLeadership != nil {
-			if err := e.config.OnAcquireLeadership(ctx); err != nil {
+		if cfg.OnAcquireLeadership != nil {
+			if err := cfg.OnAcquireLeadership(ctx); err != nil {
 				e.logger.Error("OnAcquireLeadership hook failed, resigning leadership", "error", err)
 
 				// Resign leadership immediately. If Stop has already stepped
@@ -426,7 +462,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 
 				// Clean up and mark the record resigned so others can take over
 				e.resignLeadership(ctx, wasLeader)
-				return
+				return false
 			}
 		}
 
@@ -438,6 +474,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context) {
 		}
 		e.mu.Unlock()
 	}
+	return false
 }
 
 // readLeaderRecord reads the current leader record from storage
@@ -461,10 +498,10 @@ func (e *S3Elector) readLeaderRecord(ctx context.Context, key string) (*LeaderRe
 }
 
 // updateLeaderRecord updates the leader record in storage using conditional write
-func (e *S3Elector) updateLeaderRecord(ctx context.Context, key, leaderID string, etag string) error {
+func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, etag string) error {
 	record := &LeaderRecord{
-		LeaderID:    leaderID,
-		LeaderAddr:  e.config.ServerAddr,
+		LeaderID:    cfg.ServerID,
+		LeaderAddr:  cfg.ServerAddr,
 		LastUpdated: time.Now(),
 	}
 
@@ -473,11 +510,11 @@ func (e *S3Elector) updateLeaderRecord(ctx context.Context, key, leaderID string
 		return fmt.Errorf("failed to marshal leader record: %w", err)
 	}
 
-	return e.storage.PutIfMatch(ctx, key, data, etag)
+	return e.storage.PutIfMatch(ctx, cfg.LockfilePath, data, etag)
 }
 
 // attemptLeadership attempts to acquire leadership through conditional writes
-func (e *S3Elector) attemptLeadership(ctx context.Context, key string, currentRecord *LeaderRecord) error {
+func (e *S3Elector) attemptLeadership(ctx context.Context, cfg *ElectorConfig, currentRecord *LeaderRecord) error {
 	// Get the ETag from current record if it exists, empty string if not
 	etag := ""
 	if currentRecord != nil {
@@ -485,7 +522,7 @@ func (e *S3Elector) attemptLeadership(ctx context.Context, key string, currentRe
 	}
 
 	// Create new leader record with conditional write
-	return e.updateLeaderRecord(ctx, key, e.config.ServerID, etag)
+	return e.updateLeaderRecord(ctx, cfg, etag)
 }
 
 // resignLeadership attempts to resign from leadership
@@ -493,11 +530,12 @@ func (e *S3Elector) attemptLeadership(ctx context.Context, key string, currentRe
 // OnLoseLeadership call. The record is checked either way, as an election
 // cycle may have claimed it just as Stop began, without becoming leader.
 func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
-	lockKey := e.config.LockfilePath
+	cfg := e.currentConfig()
+	lockKey := cfg.LockfilePath
 
 	// Call OnLoseLeadership hook first
-	if wasLeader && e.config.OnLoseLeadership != nil {
-		if err := e.config.OnLoseLeadership(ctx); err != nil {
+	if wasLeader && cfg.OnLoseLeadership != nil {
+		if err := cfg.OnLoseLeadership(ctx); err != nil {
 			e.logger.Warn("OnLoseLeadership hook failed during resignation", "error", err)
 		}
 	}
@@ -506,7 +544,7 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	// read and write below a fresh timeout of one election interval. This is
 	// still safe: we only write if we're still the leader, and the ETag check
 	// stops us overwriting a new leader who took over in the meantime.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.config.FrequentInterval)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.FrequentInterval)
 	defer cancel()
 
 	// Read current record to get ETag
@@ -517,7 +555,7 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	}
 
 	// Only resign a record that names this server and isn't already resigned
-	if record == nil || record.LeaderID != e.config.ServerID || record.resigned() {
+	if record == nil || record.LeaderID != cfg.ServerID || record.resigned() {
 		if wasLeader {
 			e.logger.Warn("Failed to resign from leadership - no longer the current leader")
 		}
@@ -563,13 +601,19 @@ func (e *S3Elector) EnablePeerMode(caCert []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	e.config.PeerMode = true
-	e.config.PeerCACert = caCert
+	// Replace the config instead of changing it, as a running cycle may be
+	// reading it without the lock
+	cfg := *e.config
+	cfg.PeerMode = true
+	cfg.PeerCACert = caCert
+	e.config = &cfg
 	e.logger.Info("Peer mode enabled for cost optimization")
 	return nil
 }
 
-// UpdateConfig allows dynamic reconfiguration of the elector
+// UpdateConfig allows dynamic reconfiguration of the elector. New intervals
+// take effect straight away. LockfilePath and ServerID can't change once the
+// elector has started.
 func (e *S3Elector) UpdateConfig(newConfig ElectorConfig) error {
 	if err := newConfig.Validate(); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
@@ -578,8 +622,18 @@ func (e *S3Elector) UpdateConfig(newConfig ElectorConfig) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.started && (newConfig.LockfilePath != e.config.LockfilePath || newConfig.ServerID != e.config.ServerID) {
+		return fmt.Errorf("lockfile path and server ID can't change while the elector is running")
+	}
+
 	e.config = &newConfig
 	e.logger.Info("Configuration updated", "lockfilePath", newConfig.LockfilePath, "serverID", newConfig.ServerID)
+
+	// Wake the election loop so it reschedules with the new intervals
+	select {
+	case e.configChanged <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
@@ -594,27 +648,27 @@ func (e *S3Elector) GetConfig() *ElectorConfig {
 }
 
 // tryPeerHealthCheck attempts to check leader health via peer communication
-func (e *S3Elector) tryPeerHealthCheck(ctx context.Context, leaderAddress string) (*LeaderRecord, error) {
-	if !e.config.PeerMode || leaderAddress == "" {
+func (e *S3Elector) tryPeerHealthCheck(ctx context.Context, cfg *ElectorConfig, leaderAddress string) (*LeaderRecord, error) {
+	if !cfg.PeerMode || leaderAddress == "" {
 		return nil, fmt.Errorf("peer mode not enabled or no leader address")
 	}
 
 	return e.retryOperation(ctx, func() (*LeaderRecord, error) {
-		return e.performPeerHealthCheck(ctx, leaderAddress)
+		return e.performPeerHealthCheck(ctx, cfg, leaderAddress)
 	})
 }
 
 // performPeerHealthCheck makes an HTTPS request to the leader health endpoint
-func (e *S3Elector) performPeerHealthCheck(ctx context.Context, leaderAddress string) (*LeaderRecord, error) {
+func (e *S3Elector) performPeerHealthCheck(ctx context.Context, cfg *ElectorConfig, leaderAddress string) (*LeaderRecord, error) {
 	// Create HTTP client with CA certificate validation if available
 	client := &http.Client{
-		Timeout: e.config.PeerTimeout,
+		Timeout: cfg.PeerTimeout,
 	}
 
-	if e.config.PeerCACert != nil {
+	if cfg.PeerCACert != nil {
 		// Create CA certificate pool
 		caCertPool := x509.NewCertPool()
-		if !caCertPool.AppendCertsFromPEM(e.config.PeerCACert) {
+		if !caCertPool.AppendCertsFromPEM(cfg.PeerCACert) {
 			return nil, fmt.Errorf("failed to parse CA certificate")
 		}
 
@@ -628,7 +682,7 @@ func (e *S3Elector) performPeerHealthCheck(ctx context.Context, leaderAddress st
 	}
 
 	// Construct URL (assume HTTPS)
-	url := fmt.Sprintf("https://%s%s", leaderAddress, e.config.PeerHealthPath)
+	url := fmt.Sprintf("https://%s%s", leaderAddress, cfg.PeerHealthPath)
 
 	// Create request with context
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)

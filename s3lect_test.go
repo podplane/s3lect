@@ -7,11 +7,15 @@ package s3lect
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -194,7 +198,7 @@ func TestResignedAtTakeover(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			elector.performElectionCycle(context.Background())
+			elector.performElectionCycle(context.Background(), false)
 			if elector.IsLeader() != resigned {
 				t.Fatalf("got IsLeader %v, want %v", elector.IsLeader(), resigned)
 			}
@@ -555,11 +559,12 @@ func TestS3Elector(t *testing.T) {
 		}
 
 		config2 := &ElectorConfig{
-			LockfilePath:     "test-locks/failover-group.json",
-			ServerID:         "instance-2",
-			ServerAddr:       "test-instance-2:8443",
-			FrequentInterval: 100 * time.Millisecond,
-			LeaderTimeout:    300 * time.Millisecond,
+			LockfilePath:       "test-locks/failover-group.json",
+			ServerID:           "instance-2",
+			ServerAddr:         "test-instance-2:8443",
+			FrequentInterval:   100 * time.Millisecond,
+			InfrequentInterval: 400 * time.Millisecond,
+			LeaderTimeout:      300 * time.Millisecond,
 		}
 
 		elector1, err := NewS3Elector(S3ElectorOptions{
@@ -663,6 +668,29 @@ func TestS3Elector(t *testing.T) {
 		}
 		if config.LeaderTimeout == 0 {
 			t.Error("Default leader timeout should be set")
+		}
+
+		// Interval invariants. The defaults (5s, 30s, 15s) are valid even
+		// though InfrequentInterval is longer than LeaderTimeout.
+		for _, tc := range []struct {
+			frequent, infrequent, timeout time.Duration
+			valid                         bool
+		}{
+			{0, 0, 0, true},
+			{-time.Second, 0, 0, false},
+			{0, 0, -time.Second, false},
+			{15 * time.Second, 0, 0, false},                              // leader would miss its own timeout
+			{14 * time.Second, 0, 0, true},                               // just under the default timeout
+			{10 * time.Second, 9 * time.Second, 20 * time.Second, false}, // infrequent below frequent
+			{10 * time.Second, 10 * time.Second, 20 * time.Second, true},
+		} {
+			config := &ElectorConfig{
+				LockfilePath: "test-locks/test.json", ServerID: "test-id", ServerAddr: "test:8443",
+				FrequentInterval: tc.frequent, InfrequentInterval: tc.infrequent, LeaderTimeout: tc.timeout,
+			}
+			if err := config.Validate(); (err == nil) != tc.valid {
+				t.Errorf("Validate(%v, %v, %v) = %v, want valid %v", tc.frequent, tc.infrequent, tc.timeout, err, tc.valid)
+			}
 		}
 	})
 
@@ -1020,4 +1048,282 @@ func TestWaitForNextElection(t *testing.T) {
 			t.Error("Expected to be leader")
 		}
 	})
+}
+
+// countingStorage counts reads and writes, and can make them fail.
+type countingStorage struct {
+	Storage
+	gets, puts         atomic.Int32
+	failGets, failPuts atomic.Bool
+}
+
+func (s *countingStorage) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.gets.Add(1)
+	if s.failGets.Load() {
+		return nil, "", errors.New("injected read failure")
+	}
+	return s.Storage.Get(ctx, key)
+}
+
+func (s *countingStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
+	s.puts.Add(1)
+	if s.failPuts.Load() {
+		return errors.New("injected write failure")
+	}
+	return s.Storage.PutIfMatch(ctx, key, data, etag)
+}
+
+// newCountingElector creates "server-1", with record already in storage if
+// it isn't nil.
+func newCountingElector(t *testing.T, record *LeaderRecord, cfg ElectorConfig) (*S3Elector, *countingStorage) {
+	t.Helper()
+	mock, err := NewMockStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.LockfilePath, cfg.ServerID, cfg.ServerAddr = "leader.json", "server-1", "localhost:8443"
+	if record != nil {
+		data, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mock.PutIfMatch(context.Background(), cfg.LockfilePath, data, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := &countingStorage{Storage: mock}
+	elector, err := NewS3Elector(S3ElectorOptions{Storage: store, Config: &cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return elector, store
+}
+
+// TestElectionCycleStability checks which outcomes let the next cycle wait
+// InfrequentInterval. Only a follower that found an active leader may wait.
+func TestElectionCycleStability(t *testing.T) {
+	ctx := context.Background()
+	otherLeader := func(age time.Duration) *LeaderRecord {
+		return &LeaderRecord{LeaderID: "server-2", LeaderAddr: "localhost:9443", LastUpdated: time.Now().Add(-age)}
+	}
+
+	t.Run("leader stays frequent", func(t *testing.T) {
+		elector, store := newCountingElector(t, nil, ElectorConfig{})
+		if elector.performElectionCycle(ctx, false) || !elector.IsLeader() {
+			t.Fatal("acquiring leadership should stay frequent")
+		}
+		// Even if the loop passed stable, a leader must renew on time
+		if elector.performElectionCycle(ctx, true) || store.puts.Load() != 2 {
+			t.Fatalf("renewal should stay frequent, puts = %d", store.puts.Load())
+		}
+		store.failPuts.Store(true)
+		if elector.performElectionCycle(ctx, true) {
+			t.Fatal("failed renewal should stay frequent")
+		}
+	})
+
+	t.Run("follower of active leader goes infrequent", func(t *testing.T) {
+		elector, _ := newCountingElector(t, otherLeader(0), ElectorConfig{})
+		if !elector.performElectionCycle(ctx, false) || elector.IsLeader() {
+			t.Fatal("follower of an active leader should go infrequent")
+		}
+	})
+
+	t.Run("stale leader stays frequent", func(t *testing.T) {
+		elector, _ := newCountingElector(t, otherLeader(time.Minute), ElectorConfig{})
+		if elector.performElectionCycle(ctx, true) || !elector.IsLeader() {
+			t.Fatal("taking over a stale leader should stay frequent")
+		}
+	})
+
+	t.Run("lost race stays frequent", func(t *testing.T) {
+		elector, store := newCountingElector(t, nil, ElectorConfig{})
+		store.failPuts.Store(true)
+		if elector.performElectionCycle(ctx, true) || elector.IsLeader() {
+			t.Fatal("a failed claim should stay frequent")
+		}
+	})
+
+	t.Run("storage error stays frequent then recovers", func(t *testing.T) {
+		elector, store := newCountingElector(t, otherLeader(0), ElectorConfig{})
+		store.failGets.Store(true)
+		if elector.performElectionCycle(ctx, true) {
+			t.Fatal("a read error should go frequent")
+		}
+		store.failGets.Store(false)
+		if !elector.performElectionCycle(ctx, false) {
+			t.Fatal("a successful read should go back to infrequent")
+		}
+	})
+}
+
+// TestPeerModeStableFollower checks that only stable followers ask the
+// leader, and that a failed peer check reads storage and goes frequent.
+func TestPeerModeStableFollower(t *testing.T) {
+	var requests atomic.Int32
+	var down atomic.Bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if down.Load() {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(LeaderRecord{LeaderID: "server-2", LeaderAddr: r.Host, LastUpdated: time.Now()})
+	}))
+	defer server.Close()
+	addr := strings.TrimPrefix(server.URL, "https://")
+	caCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+
+	ctx := context.Background()
+	elector, store := newCountingElector(t,
+		&LeaderRecord{LeaderID: "server-2", LeaderAddr: addr, LastUpdated: time.Now()},
+		ElectorConfig{PeerMode: true, PeerCACert: caCert})
+	check := func(stable, wantStable bool, wantGets, wantRequests int32) {
+		t.Helper()
+		if got := elector.performElectionCycle(ctx, stable); got != wantStable {
+			t.Fatalf("performElectionCycle(stable=%v) = %v, want %v", stable, got, wantStable)
+		}
+		if store.gets.Load() != wantGets || requests.Load() != wantRequests {
+			t.Fatalf("got %d reads and %d peer requests, want %d and %d", store.gets.Load(), requests.Load(), wantGets, wantRequests)
+		}
+	}
+
+	check(false, true, 1, 0) // a frequent cycle reads storage, not the peer
+	check(true, true, 1, 1)  // a stable cycle asks the peer and skips storage
+	down.Store(true)
+	check(true, false, 2, 4) // three failed attempts, then storage, then frequent
+	down.Store(false)
+	check(false, true, 3, 4) // the next frequent cycle reads storage directly
+	if elector.IsLeader() {
+		t.Fatal("follower should not take over a leader that's still in storage")
+	}
+}
+
+// TestElectionLoopIntervals checks the running loop: the leader renews every
+// FrequentInterval, a follower waits InfrequentInterval, UpdateConfig
+// reschedules straight away, and failover happens within LeaderTimeout plus
+// InfrequentInterval.
+func TestElectionLoopIntervals(t *testing.T) {
+	mock, err := NewMockStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newElector := func(id string, infrequent time.Duration) (*S3Elector, *countingStorage) {
+		store := &countingStorage{Storage: mock}
+		elector, err := NewS3Elector(S3ElectorOptions{Storage: store, Config: &ElectorConfig{
+			LockfilePath: "leader.json", ServerID: id, ServerAddr: id + ":8443",
+			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: infrequent, LeaderTimeout: 200 * time.Millisecond,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return elector, store
+	}
+	leader, leaderStore := newElector("server-1", time.Second)
+	follower, followerStore := newElector("server-2", 10*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := leader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = leader.Stop() }()
+	if err := leader.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = follower.Stop() }()
+
+	putsBefore := leaderStore.puts.Load()
+	time.Sleep(500 * time.Millisecond)
+	if puts := leaderStore.puts.Load() - putsBefore; puts < 10 {
+		t.Errorf("leader renewed %d times in 500ms, want about 25 at FrequentInterval", puts)
+	}
+	if gets := followerStore.gets.Load(); gets != 1 {
+		t.Errorf("follower read storage %d times in 500ms, want 1 before its 10s InfrequentInterval", gets)
+	}
+
+	// A shorter InfrequentInterval applies without waiting out the old 10s
+	newConfig := *follower.GetConfig()
+	newConfig.InfrequentInterval = 50 * time.Millisecond
+	if err := follower.UpdateConfig(newConfig); err != nil {
+		t.Fatal(err)
+	}
+	getsBefore := followerStore.gets.Load()
+	time.Sleep(300 * time.Millisecond)
+	if gets := followerStore.gets.Load() - getsBefore; gets < 2 || gets > 9 {
+		t.Errorf("follower read storage %d times in 300ms, want about 6 at the new 50ms InfrequentInterval", gets)
+	}
+
+	newConfig.ServerID = "server-3"
+	if err := follower.UpdateConfig(newConfig); err == nil {
+		t.Error("UpdateConfig should refuse to change ServerID while running")
+	}
+
+	// The leader stops renewing without resigning, as if it had crashed
+	start := time.Now()
+	leaderStore.failPuts.Store(true)
+	if err := follower.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond+200*time.Millisecond {
+		t.Errorf("failover took %s, want under LeaderTimeout + InfrequentInterval (250ms) plus slack", elapsed)
+	}
+}
+
+// TestPeerModeIgnoresInfrequentInterval checks that a stable peer-mode
+// follower asks the leader every FrequentInterval. Its checks don't read
+// storage, so waiting InfrequentInterval would only slow failover.
+func TestPeerModeIgnoresInfrequentInterval(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_ = json.NewEncoder(w).Encode(LeaderRecord{LeaderID: "server-1", LeaderAddr: r.Host, LastUpdated: time.Now()})
+	}))
+	defer server.Close()
+	caCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+
+	mock, err := NewMockStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	newElector := func(id, addr string, store Storage) *S3Elector {
+		elector, err := NewS3Elector(S3ElectorOptions{Storage: store, Config: &ElectorConfig{
+			LockfilePath: "leader.json", ServerID: id, ServerAddr: addr,
+			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: 10 * time.Second, LeaderTimeout: 200 * time.Millisecond,
+			PeerMode: true, PeerCACert: caCert,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return elector
+	}
+	// The leader advertises the test server as its peer health endpoint
+	leader := newElector("server-1", strings.TrimPrefix(server.URL, "https://"), mock)
+	followerStore := &countingStorage{Storage: mock}
+	follower := newElector("server-2", "localhost:8443", followerStore)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := leader.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = leader.Stop() }()
+	if err := leader.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = follower.Stop() }()
+
+	time.Sleep(300 * time.Millisecond)
+	if gets := followerStore.gets.Load(); gets != 1 {
+		t.Errorf("follower read storage %d times, want only its first read", gets)
+	}
+	if got := requests.Load(); got < 5 {
+		t.Errorf("follower made %d peer checks in 300ms, want about 15 at FrequentInterval", got)
+	}
 }

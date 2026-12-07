@@ -45,7 +45,9 @@ type Elector interface {
 	// EnablePeerMode enables peer mode with the provided CA certificate
 	EnablePeerMode(caCert []byte) error
 
-	// UpdateConfig allows dynamic reconfiguration of the elector
+	// UpdateConfig allows dynamic reconfiguration of the elector. New
+	// intervals take effect straight away. LockfilePath and ServerID can't
+	// change once the elector has started.
 	UpdateConfig(newConfig ElectorConfig) error
 
 	// GetConfig returns the current configuration
@@ -75,10 +77,17 @@ type ElectorConfig struct {
 	// ServerAddr is the address to advertise for peer health checks
 	ServerAddr string
 
-	// FrequentInterval is how often to check for leadership during transitions (default: 5s)
+	// FrequentInterval is how often the leader renews its record, and how
+	// often other instances check storage during transitions or after an
+	// error (default: 5s). Must be less than LeaderTimeout.
 	FrequentInterval time.Duration
 
-	// InfrequentInterval is how often to check for leadership during stable periods (default: 30s)
+	// InfrequentInterval is how often a follower reads storage once it has
+	// found an active leader (default: 30s). Must be at least
+	// FrequentInterval. A follower can take up to LeaderTimeout +
+	// InfrequentInterval to notice that the leader has stopped. It doesn't
+	// apply in PeerMode, where followers ask the leader every
+	// FrequentInterval instead of reading storage.
 	InfrequentInterval time.Duration
 
 	// LeaderTimeout is how long to wait before considering leader dead (default: 15s)
@@ -137,6 +146,15 @@ func (c *ElectorConfig) Validate() error {
 	}
 	if c.PeerTimeout == 0 {
 		c.PeerTimeout = 3 * time.Second
+	}
+	if c.FrequentInterval < 0 || c.InfrequentInterval < 0 || c.LeaderTimeout < 0 || c.PeerTimeout < 0 {
+		return fmt.Errorf("intervals and timeouts must be positive")
+	}
+	if c.FrequentInterval >= c.LeaderTimeout {
+		return fmt.Errorf("frequent interval (%s) must be less than leader timeout (%s)", c.FrequentInterval, c.LeaderTimeout)
+	}
+	if c.FrequentInterval > c.InfrequentInterval {
+		return fmt.Errorf("frequent interval (%s) must not be more than infrequent interval (%s)", c.FrequentInterval, c.InfrequentInterval)
 	}
 	return nil
 }
