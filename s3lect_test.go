@@ -6,12 +6,162 @@ package s3lect
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+// resignationStorage wraps a Storage so tests can inspect each read and write
+// made during resignation. It still passes every call through unchanged.
+type resignationStorage struct {
+	Storage
+	beforeGet func(context.Context)
+	beforePut func(context.Context, string)
+}
+
+// Get runs the beforeGet check, then fails if the context is already done,
+// just like a real storage call would.
+func (s *resignationStorage) Get(ctx context.Context, key string) ([]byte, string, error) {
+	s.beforeGet(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	return s.Storage.Get(ctx, key)
+}
+
+// PutIfMatch runs the beforePut check, which can also sneak in a write from
+// another server, then fails if the context is already done.
+func (s *resignationStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
+	s.beforePut(ctx, etag)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Storage.PutIfMatch(ctx, key, data, etag)
+}
+
+// TestResignationAfterHookCancellation checks that resigning still works when
+// the OnLoseLeadership hook cancels its context: storage calls get a fresh
+// timeout, but we still never overwrite a record owned by another server.
+func TestResignationAfterHookCancellation(t *testing.T) {
+	const interval = 2 * time.Second
+	for _, scenario := range []string{"owned", "different owner", "concurrent takeover"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, err := NewMockStorage(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			const key = "leader.json"
+			record := LeaderRecord{LeaderID: "server-1", LastUpdated: time.Now().UTC()}
+			if scenario == "different owner" {
+				record.LeaderID = "server-2"
+			}
+			data, err := json.Marshal(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.PutIfMatch(context.Background(), key, data, ""); err != nil {
+				t.Fatal(err)
+			}
+			_, originalETag, err := store.Get(context.Background(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hookCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			hookReturned := false
+			var hookFinished time.Time
+			var storageCtx context.Context
+			puts := 0
+			observed := &resignationStorage{
+				Storage: store,
+				beforeGet: func(ctx context.Context) {
+					if !hookReturned {
+						t.Fatal("storage accessed before cleanup hook returned")
+					}
+					if err := ctx.Err(); err != nil {
+						t.Fatalf("storage inherited canceled hook context: %v", err)
+					}
+					deadline, ok := ctx.Deadline()
+					if !ok || deadline.Before(hookFinished.Add(interval)) || deadline.After(time.Now().Add(interval)) {
+						t.Fatalf("expected a full %s storage budget after cleanup, got deadline %v", interval, deadline)
+					}
+					storageCtx = ctx
+				},
+				beforePut: func(ctx context.Context, etag string) {
+					puts++
+					if ctx != storageCtx || ctx.Err() != nil {
+						t.Fatal("write did not share the live storage budget")
+					}
+					if etag != originalETag {
+						t.Fatalf("write lost the read ETag: got %q, want %q", etag, originalETag)
+					}
+					if scenario == "concurrent takeover" {
+						record.LeaderID = "server-2"
+						competingData, err := json.Marshal(record)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := store.PutIfMatch(context.Background(), key, competingData, etag); err != nil {
+							t.Fatal(err)
+						}
+					}
+				},
+			}
+			elector, err := NewS3Elector(S3ElectorOptions{
+				Storage: observed,
+				Config: &ElectorConfig{
+					LockfilePath: key, ServerID: "server-1", ServerAddr: "localhost:8443",
+					FrequentInterval: interval,
+					OnLoseLeadership: func(ctx context.Context) error {
+						if ctx != hookCtx {
+							t.Fatal("hook context changed")
+						}
+						cancel()
+						hookReturned = true
+						hookFinished = time.Now()
+						return ctx.Err()
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			elector.resignLeadership(hookCtx)
+			if storageCtx == nil {
+				t.Fatal("resignation never read the leader record")
+			}
+			if !errors.Is(storageCtx.Err(), context.Canceled) {
+				t.Fatal("storage context not canceled after resignation")
+			}
+			wantPuts := 1
+			if scenario == "different owner" {
+				wantPuts = 0
+			}
+			if puts != wantPuts {
+				t.Fatalf("got %d conditional writes, want %d", puts, wantPuts)
+			}
+			data, _, err = store.Get(context.Background(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result LeaderRecord
+			if err := json.Unmarshal(data, &result); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "owned" {
+				if result.LeaderID != "server-1" || !result.LastUpdated.IsZero() {
+					t.Fatalf("owned record not resigned: %+v", result)
+				}
+			} else if result.LeaderID != "server-2" || !result.LastUpdated.Equal(record.LastUpdated) {
+				t.Fatalf("another owner's record was changed: %+v", result)
+			}
+		})
+	}
+}
 
 func TestS3Elector(t *testing.T) {
 	// Create temp storage

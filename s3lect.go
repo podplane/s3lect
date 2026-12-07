@@ -481,6 +481,13 @@ func (e *S3Elector) resignLeadership(ctx context.Context) {
 		}
 	}
 
+	// The hook may have used up (or canceled) the caller's context, so give the
+	// read and write below a fresh timeout of one election interval. This is
+	// still safe: we only write if we're still the leader, and the ETag check
+	// stops us overwriting a new leader who took over in the meantime.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.config.FrequentInterval)
+	defer cancel()
+
 	// Read current record to get ETag
 	record, err := e.readLeaderRecord(ctx, lockKey)
 	if err != nil {

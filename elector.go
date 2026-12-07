@@ -16,7 +16,10 @@ type Elector interface {
 	// Start begins the leader election process
 	Start(ctx context.Context) error
 
-	// Stop stops the leader election process
+	// Stop stops the leader election process. If this instance is the leader,
+	// Stop runs OnLoseLeadership and then gives up the lock, which can take
+	// up to 5s for the hook plus one FrequentInterval. Other calls on the
+	// elector, including IsLeader, block until Stop returns.
 	Stop() error
 
 	// IsLeader returns true if this instance is currently the leader
