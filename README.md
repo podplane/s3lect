@@ -109,7 +109,7 @@ S3lect is configured through the `ElectorConfig` structure:
 
 - **LockfilePath** (required): object storage key/path for the leader lockfile (e.g., "leader/my-group.json")
 - **ServerID** (required): Unique identifier for this instance
-- **ServerAddr** (required, even without peer mode): Network address for peer communication (e.g., "10.0.1.42:8443")
+- **ServerAddr** (required in peer mode): Network address for peer communication (e.g., "10.0.1.42:8443"). `EnablePeerMode()` returns an error if it isn't set
 - **FrequentInterval**: Leader renewal interval, and follower polling interval during transitions (default: 5s). Must be less than LeaderTimeout
 - **InfrequentInterval**: Follower storage polling interval once a leader is established, when peer mode is off (default: 30s). Must be at least FrequentInterval
 - **LeaderTimeout**: Time before considering leader failed (default: 15s)

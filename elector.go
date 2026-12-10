@@ -46,7 +46,8 @@ type Elector interface {
 	// GetLeadershipStatus returns detailed leadership status
 	GetLeadershipStatus() *LeadershipStatus
 
-	// EnablePeerMode enables peer mode with the provided CA certificate
+	// EnablePeerMode enables peer mode with the provided CA certificate. It
+	// returns an error if ServerAddr isn't set.
 	EnablePeerMode(caCert []byte) error
 
 	// UpdateConfig allows dynamic reconfiguration of the elector. New
@@ -78,7 +79,8 @@ type ElectorConfig struct {
 	// ServerID is this instance's unique identifier
 	ServerID string
 
-	// ServerAddr is the address to advertise for peer health checks
+	// ServerAddr is the address to advertise for peer health checks.
+	// Required in PeerMode, as followers can't check a leader without one.
 	ServerAddr string
 
 	// FrequentInterval is how often the leader renews its record, and how
@@ -133,8 +135,8 @@ func (c *ElectorConfig) Validate() error {
 	if c.ServerID == "" {
 		return fmt.Errorf("server ID is required")
 	}
-	if c.ServerAddr == "" {
-		return fmt.Errorf("server address is required")
+	if c.PeerMode && c.ServerAddr == "" {
+		return fmt.Errorf("server address is required in peer mode")
 	}
 	if c.FrequentInterval == 0 {
 		c.FrequentInterval = 5 * time.Second

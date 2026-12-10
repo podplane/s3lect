@@ -659,6 +659,20 @@ func TestS3Elector(t *testing.T) {
 			t.Error("Expected validation error for empty ServerID")
 		}
 
+		// ServerAddr is only needed in peer mode, including peer mode
+		// enabled later on
+		config = &ElectorConfig{LockfilePath: "test-locks/test.json", ServerID: "test-id"}
+		elector, err := NewS3Elector(S3ElectorOptions{Config: config, Storage: NewMock()})
+		if err != nil {
+			t.Errorf("ServerAddr should be optional without peer mode: %v", err)
+		} else if err := elector.EnablePeerMode(nil); err == nil || elector.GetConfig().PeerMode {
+			t.Error("EnablePeerMode should refuse an empty ServerAddr")
+		}
+		config.PeerMode = true
+		if err := config.Validate(); err == nil {
+			t.Error("Expected validation error for empty ServerAddr in peer mode")
+		}
+
 		// Test valid config with defaults
 		config = &ElectorConfig{
 			LockfilePath: "test-locks/test.json",

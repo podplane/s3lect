@@ -702,6 +702,10 @@ func (e *S3Elector) EnablePeerMode(caCert []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.config.ServerAddr == "" {
+		return fmt.Errorf("server address is required in peer mode")
+	}
+
 	// Replace the config instead of changing it, as a running cycle may be
 	// reading it without the lock
 	cfg := *e.config
