@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -169,38 +168,46 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 	}
 }
 
-// TestResignedAtTakeover checks that a record marked with resignedAt is taken
-// over straight away, even when its lastUpdated is still recent.
-func TestResignedAtTakeover(t *testing.T) {
-	for _, resigned := range []bool{false, true} {
-		t.Run(fmt.Sprintf("resigned=%v", resigned), func(t *testing.T) {
-			store, err := NewMockStorage(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			const key = "leader.json"
-			now := time.Now()
-			record := LeaderRecord{LeaderID: "server-2", LastUpdated: now}
-			if resigned {
-				record.ResignedAt = &now
-			}
-			data, err := json.Marshal(record)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := store.PutIfMatch(context.Background(), key, data, ""); err != nil {
-				t.Fatal(err)
-			}
-			elector, err := NewS3Elector(S3ElectorOptions{
-				Storage: store,
-				Config:  &ElectorConfig{LockfilePath: key, ServerID: "server-1", ServerAddr: "localhost:8443"},
+// TestTakeoverWait checks that a server taking over from a leader that may
+// still be running waits one cycle before leading, so that leader has time
+// to step down. It leads straight away when no other leader can be running:
+// there's no record, the leader resigned, or the record is long abandoned.
+func TestTakeoverWait(t *testing.T) {
+	const interval, timeout = 100 * time.Millisecond, 300 * time.Millisecond
+	// Just past the age at which an unresigned record is long abandoned
+	abandoned := timeout + interval + staleRecordMargin + time.Second
+	now := time.Now()
+	for _, tc := range []struct {
+		name   string
+		record *LeaderRecord
+		wait   bool
+	}{
+		{"no record", nil, false},
+		{"resigned", &LeaderRecord{LeaderID: "server-2", LastUpdated: now, ResignedAt: &now}, false},
+		{"resigned before v1.1.0", &LeaderRecord{LeaderID: "server-2"}, false},
+		{"timed out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-timeout)}, true},
+		{"timed out minutes ago", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-abandoned + 2*time.Second)}, true},
+		{"abandoned", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-abandoned)}, false},
+		{"our own active record", &LeaderRecord{LeaderID: "server-1", LastUpdated: now}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acquired := 0
+			elector, _ := newCountingElector(t, tc.record, ElectorConfig{
+				FrequentInterval: interval, LeaderTimeout: timeout,
+				OnAcquireLeadership: func(context.Context) error { acquired++; return nil },
 			})
-			if err != nil {
-				t.Fatal(err)
+			ctx := context.Background()
+			elector.performElectionCycle(ctx, false)
+			if elector.IsLeader() == tc.wait || acquired != map[bool]int{true: 0, false: 1}[tc.wait] {
+				t.Fatalf("after claiming: IsLeader %v with %d acquire hook calls, want wait=%v", elector.IsLeader(), acquired, tc.wait)
 			}
-			elector.performElectionCycle(context.Background(), false)
-			if elector.IsLeader() != resigned {
-				t.Fatalf("got IsLeader %v, want %v", elector.IsLeader(), resigned)
+			// While waiting we hold the record, so others see us as leader
+			if got := elector.LeaderID(); got != "server-1" {
+				t.Fatalf("LeaderID = %q after claiming, want server-1", got)
+			}
+			elector.performElectionCycle(ctx, false)
+			if !elector.IsLeader() || acquired != 1 {
+				t.Fatalf("next cycle: IsLeader %v with %d acquire hook calls, want true and 1", elector.IsLeader(), acquired)
 			}
 		})
 	}
@@ -1159,6 +1166,9 @@ func TestElectionCycleStability(t *testing.T) {
 
 	t.Run("stale leader stays frequent", func(t *testing.T) {
 		elector, _ := newCountingElector(t, otherLeader(time.Minute), ElectorConfig{})
+		if elector.performElectionCycle(ctx, true) || elector.IsLeader() {
+			t.Fatal("claiming a stale leader's record should stay frequent while waiting to lead")
+		}
 		if elector.performElectionCycle(ctx, true) || !elector.IsLeader() {
 			t.Fatal("taking over a stale leader should stay frequent")
 		}
@@ -1418,19 +1428,5 @@ func TestLeaseFencing(t *testing.T) {
 				t.Fatal("should be leader again once storage recovers")
 			}
 		})
-	}
-}
-
-// TestReclaimOwnRecordRunsAcquireHook checks that a server that finds its
-// own active record without being leader, as after a quick restart, runs
-// OnAcquireLeadership when it takes leadership back.
-func TestReclaimOwnRecordRunsAcquireHook(t *testing.T) {
-	acquired := 0
-	elector, _ := newCountingElector(t,
-		&LeaderRecord{LeaderID: "server-1", LeaderAddr: "localhost:8443", LastUpdated: time.Now()},
-		ElectorConfig{OnAcquireLeadership: func(context.Context) error { acquired++; return nil }})
-	elector.performElectionCycle(context.Background(), false)
-	if !elector.IsLeader() || acquired != 1 {
-		t.Fatalf("got IsLeader %v and %d acquire hook calls, want true and 1", elector.IsLeader(), acquired)
 	}
 }

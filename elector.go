@@ -38,7 +38,9 @@ type Elector interface {
 	// Returns the leadership status after the election completes
 	WaitForNextElection(ctx context.Context, since time.Time) (*LeadershipStatus, error)
 
-	// LeaderID returns the current leader's identity
+	// LeaderID returns the current leader's identity. After this instance
+	// claims the record, it returns this instance's ID up to one
+	// FrequentInterval before IsLeader returns true.
 	LeaderID() string
 
 	// GetLeadershipStatus returns detailed leadership status
@@ -107,7 +109,9 @@ type ElectorConfig struct {
 	// PeerCACert is the CA certificate for validating peer HTTPS connections
 	PeerCACert []byte
 
-	// OnAcquireLeadership is called after successfully claiming leadership in S3.
+	// OnAcquireLeadership is called on becoming leader. When taking over
+	// from a leader that may still be running, that's one FrequentInterval
+	// after claiming the record in S3, so the old leader can step down first.
 	// If this hook returns an error, leadership will be automatically resigned.
 	// This is useful for critical operations like attaching network interfaces.
 	OnAcquireLeadership func(ctx context.Context) error
