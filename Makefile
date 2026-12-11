@@ -1,5 +1,8 @@
 .PHONY: help fmt lint test tag
 
+# Go tools are pinned in tools/go.mod, so their dependencies stay out of ours
+GOTOOL := go tool -modfile=tools/go.mod
+
 help:
 	@echo "Available targets:"
 	@echo "  fmt   - Format Go code"
@@ -11,7 +14,7 @@ fmt:
 	go fmt ./...
 
 lint:
-	golangci-lint run
+	$(GOTOOL) golangci-lint run
 
 test:
 	go test -v -race -coverprofile=coverage.out ./...

@@ -16,11 +16,11 @@ jobs:
       uses: actions/setup-go@v5
       with:
         go-version-file: go.mod
+        # The module has no dependencies, so only the tools need caching
+        cache-dependency-path: tools/go.sum
     
     - name: Lint code
-      uses: golangci/golangci-lint-action@v6
-      with:
-        version: latest
+      run: make lint
     
     - name: Test code
       run: make test
