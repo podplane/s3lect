@@ -6,14 +6,19 @@ package s3lect
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -36,10 +41,9 @@ type S3Elector struct {
 	lastElectionTime  time.Time
 	lastCheckTime     time.Time
 	consecutiveFails  int
-	// pendingClaim says we've claimed the record from another leader and are
-	// waiting one FrequentInterval before we lead. Only the election loop
-	// uses it, and Start resets it.
-	pendingClaim      bool
+	// token identifies this instance in the records it writes, so a record
+	// with our ServerID but another token isn't counted as ours
+	token             string
 	started           bool
 	cancelLoop        context.CancelFunc
 	loopDone          chan struct{}
@@ -52,8 +56,11 @@ type S3Elector struct {
 
 // LeaderRecord represents the leader information stored in S3
 type LeaderRecord struct {
-	LeaderID    string               `json:"leaderID,omitempty"`
-	LeaderAddr  string               `json:"leaderAddr,omitempty"`
+	LeaderID   string `json:"leaderID,omitempty"`
+	LeaderAddr string `json:"leaderAddr,omitempty"`
+	// LeaderToken identifies the instance that wrote the record, in case
+	// two instances are given the same LeaderID by mistake
+	LeaderToken string               `json:"leaderToken,omitempty"`
 	LastUpdated time.Time            `json:"lastUpdated"`
 	ResignedAt  *time.Time           `json:"resignedAt,omitempty"`
 	Metadata    LeaderRecordMetadata `json:"-"`
@@ -93,8 +100,14 @@ func NewS3Elector(opts S3ElectorOptions) (*S3Elector, error) {
 		return nil, fmt.Errorf("config validation failed: %w", err)
 	}
 
+	token, err := loadServerToken(opts.Config.ServerTokenPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load server token: %w", err)
+	}
+
 	return &S3Elector{
 		config:            opts.Config,
+		token:             token,
 		storage:           opts.Storage,
 		logger:            opts.Logger,
 		leadershipChan:    make(chan bool, 1),
@@ -113,7 +126,6 @@ func (e *S3Elector) Start(ctx context.Context) error {
 	}
 
 	e.started = true
-	e.pendingClaim = false
 	e.logger.Info("Starting leader election", "lockfilePath", e.config.LockfilePath, "serverID", e.config.ServerID, "serverAddr", e.config.ServerAddr)
 
 	// Start the election loop. Stop cancels its context, which also cancels
@@ -282,7 +294,17 @@ func (e *S3Elector) electionLoop(ctx context.Context) {
 		if stable && !cfg.PeerMode {
 			interval = cfg.InfrequentInterval
 		}
-		timer.Reset(time.Until(lastCycle.Add(interval)))
+		next := lastCycle.Add(interval)
+		// A leader whose renewals are failing must step down, and run
+		// OnLoseLeadership, as soon as its lease runs out. Followers wait an
+		// extra FrequentInterval past that before taking over, so leaving it
+		// to the next regular cycle would use up their whole margin.
+		e.mu.RLock()
+		if e.isLeader && e.leaseExpires.Before(next) {
+			next = e.leaseExpires
+		}
+		e.mu.RUnlock()
+		timer.Reset(time.Until(next))
 	}
 }
 
@@ -377,11 +399,12 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 
 		timeSinceUpdate := now.Sub(leaderRecord.LastUpdated)
 		leaderActive = !leaderRecord.resigned() && timeSinceUpdate < cfg.LeaderTimeout
-		ownRecord = leaderRecord.LeaderID == cfg.ServerID
+		ownRecord = e.isOwn(leaderRecord, cfg)
 
 		// If we're leader and our record is still active, renew it. If the
-		// record is ours but we aren't leader (say after a restart, or after
-		// our lease ran out), claim it below so the acquire hook runs.
+		// record is ours but we aren't leader (after a restart with the same
+		// token, or after our lease ran out), claim it below so the acquire
+		// hook runs.
 		if isLeader && ownRecord && leaderActive {
 			expires, err := e.updateLeaderRecord(storageCtx, cfg, leaderRecord.Metadata.ETag)
 			if err != nil {
@@ -401,7 +424,9 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		// If the leader is still active but not us, we're a follower
 		if leaderActive && !ownRecord {
 			var shouldCallHook bool
-			e.pendingClaim = false
+			if leaderRecord.LeaderID == cfg.ServerID {
+				e.logger.Error("Another instance is leading with our server ID", "serverID", cfg.ServerID)
+			}
 
 			e.mu.Lock()
 			if e.isLeader {
@@ -428,10 +453,19 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 			return !peerFailed
 		}
 
-		if leaderActive && !e.pendingClaim {
-			e.logger.Info("Reclaiming our own active leader record")
-		} else if !leaderActive {
+		if !leaderActive {
 			e.logger.Info("Leader appears inactive", "leaderID", leaderRecord.LeaderID, "timeSinceUpdate", timeSinceUpdate)
+		}
+
+		// A leader that times out without resigning may not know it yet: it
+		// steps down at its first check after its lease runs out, up to
+		// FrequentInterval later. Wait that long before claiming its record,
+		// so it has stopped by the time we lead.
+		if !isLeader && !ownRecord && !leaderRecord.resigned() && timeSinceUpdate < cfg.LeaderTimeout+cfg.FrequentInterval {
+			e.mu.Lock()
+			e.consecutiveFails = 0
+			e.mu.Unlock()
+			return false
 		}
 	}
 
@@ -440,7 +474,6 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 	if err != nil {
 		e.logger.Warn("Failed to acquire leadership", "error", err)
 		e.incrementFailureCount()
-		e.pendingClaim = false
 
 		// If we thought we were leader but failed to update, we're no longer
 		// leader. Check under the lock, as Stop may have already stepped down
@@ -463,25 +496,6 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		}
 		return false
 	}
-
-	// A previous leader that hasn't resigned may not know it has lost the
-	// record yet: it only steps down at its first check after its lease runs
-	// out, up to FrequentInterval later. So after taking over, wait until the
-	// next cycle before leading, unless no other leader can still be running.
-	// The next cycle renews the record, so we keep it while we wait.
-	waitedOutClaim := e.pendingClaim && ownRecord && leaderActive
-	if !isLeader && !waitedOutClaim && takeoverNeedsWait(cfg, leaderRecord, now) {
-		e.pendingClaim = true
-		e.mu.Lock()
-		e.currentLeaderID = cfg.ServerID
-		e.currentLeaderAddr = cfg.ServerAddr
-		e.lastLeaderSeen = now
-		e.consecutiveFails = 0
-		e.mu.Unlock()
-		e.logger.Info("Claimed leadership, waiting for the previous leader to step down", "wait", cfg.FrequentInterval)
-		return false
-	}
-	e.pendingClaim = false
 
 	// Successfully became/remained leader
 	e.mu.Lock()
@@ -558,6 +572,7 @@ func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, 
 	record := &LeaderRecord{
 		LeaderID:    cfg.ServerID,
 		LeaderAddr:  cfg.ServerAddr,
+		LeaderToken: e.token,
 		LastUpdated: time.Now(),
 	}
 
@@ -584,22 +599,39 @@ func (e *S3Elector) attemptLeadership(ctx context.Context, cfg *ElectorConfig, c
 	return e.updateLeaderRecord(ctx, cfg, etag)
 }
 
-// staleRecordMargin is how long past LeaderTimeout + FrequentInterval, when
-// its leader must have stepped down, a record must go without updates before
-// we take it over without waiting. The margin covers clock skew and slow
-// OnLoseLeadership hooks.
-const staleRecordMargin = 5 * time.Minute
+// isOwn reports whether this instance wrote record. Records from another
+// instance with the same ServerID, or from versions without tokens, aren't.
+func (e *S3Elector) isOwn(record *LeaderRecord, cfg *ElectorConfig) bool {
+	return record.LeaderID == cfg.ServerID && record.LeaderToken == e.token
+}
 
-// takeoverNeedsWait reports whether, after claiming record, we must wait one
-// FrequentInterval before leading because its leader may still be running.
-// It needn't wait when there's no record, when the leader resigned (it runs
-// OnLoseLeadership before marking the record), or when the record is so old
-// that its leader must have stepped down long ago.
-func takeoverNeedsWait(cfg *ElectorConfig, record *LeaderRecord, now time.Time) bool {
-	if record == nil || record.resigned() {
-		return false
+// loadServerToken reads the server token from path. If path is empty, or
+// the file doesn't exist yet, it generates a random token, and writes it to
+// path when set. A token kept in a file lets a restarted instance reclaim its
+// own lockfile/record straight away.
+func loadServerToken(path string) (string, error) {
+	if path != "" {
+		data, err := os.ReadFile(path)
+		if token := strings.TrimSpace(string(data)); err == nil && token != "" {
+			return token, nil
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
 	}
-	return now.Sub(record.LastUpdated) < cfg.LeaderTimeout+cfg.FrequentInterval+staleRecordMargin
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(b)
+	if path != "" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+			return "", err
+		}
+	}
+	return token, nil
 }
 
 // resignLeadership attempts to resign from leadership
@@ -631,8 +663,8 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 		return
 	}
 
-	// Only resign a record that names this server and isn't already resigned
-	if record == nil || record.LeaderID != cfg.ServerID || record.resigned() {
+	// Only resign a record this instance wrote that isn't already resigned
+	if record == nil || !e.isOwn(record, cfg) || record.resigned() {
 		if wasLeader {
 			e.logger.Warn("Failed to resign from leadership - no longer the current leader")
 		}

@@ -38,9 +38,7 @@ type Elector interface {
 	// Returns the leadership status after the election completes
 	WaitForNextElection(ctx context.Context, since time.Time) (*LeadershipStatus, error)
 
-	// LeaderID returns the current leader's identity. After this instance
-	// claims the record, it returns this instance's ID up to one
-	// FrequentInterval before IsLeader returns true.
+	// LeaderID returns the current leader's identity
 	LeaderID() string
 
 	// GetLeadershipStatus returns detailed leadership status
@@ -79,6 +77,16 @@ type ElectorConfig struct {
 	// ServerID is this instance's unique identifier
 	ServerID string
 
+	// ServerTokenPath is a file holding a token that identifies this
+	// instance in the lockfile, so another instance given the same ServerID
+	// by mistake can't take over its record. If the file doesn't exist,
+	// NewS3Elector creates any missing parent directories, then writes the
+	// file with a random token. Keep it on storage only this instance uses,
+	// such as a Kubernetes emptyDir, so a restart can reclaim its own record
+	// straight away. If empty, each elector uses a random token, and a
+	// restart waits for its old record to time out.
+	ServerTokenPath string
+
 	// ServerAddr is the address to advertise for peer health checks.
 	// Required in PeerMode, as followers can't check a leader without one.
 	ServerAddr string
@@ -111,9 +119,7 @@ type ElectorConfig struct {
 	// PeerCACert is the CA certificate for validating peer HTTPS connections
 	PeerCACert []byte
 
-	// OnAcquireLeadership is called on becoming leader. When taking over
-	// from a leader that may still be running, that's one FrequentInterval
-	// after claiming the record in S3, so the old leader can step down first.
+	// OnAcquireLeadership is called after successfully claiming leadership in S3.
 	// If this hook returns an error, leadership will be automatically resigned.
 	// This is useful for critical operations like attaching network interfaces.
 	OnAcquireLeadership func(ctx context.Context) error
