@@ -17,17 +17,17 @@ type Elector interface {
 	Start(ctx context.Context) error
 
 	// Stop stops the leader election process. IsLeader returns false as soon
-	// as Stop is called. Stop then cancels the context of any election check
-	// that's running (including a running hook) and waits for it to finish.
-	// Finally, if this instance was the leader, it runs OnLoseLeadership and
-	// gives up the lock, which can take up to 5s for the hook plus one
-	// FrequentInterval. Don't call Stop from a hook, as it would wait for
-	// itself forever; use `go elector.Stop()` instead.
+	// as Stop is called. Stop then cancels any election check that's running
+	// (including a running OnAcquireLeadership) and waits for it to finish.
+	// Finally, if this instance was the leader, it runs OnLoseLeadership to
+	// completion and gives up the lock, which takes as long as the hook plus
+	// up to one FrequentInterval. Don't call Stop from a hook, as it would
+	// wait for itself forever; use `go elector.Stop()` instead.
 	Stop() error
 
 	// IsLeader returns true if this instance is currently the leader. It
 	// returns false once LeaderTimeout has passed since the last successful
-	// renewal, even if the election loop hasn't stepped down yet.
+	// renewal, even if the election loop hasn't noticed yet.
 	IsLeader() bool
 
 	// WaitForLeadership blocks until this instance becomes leader. It
@@ -106,8 +106,18 @@ type ElectorConfig struct {
 	// FrequentInterval instead of reading storage.
 	InfrequentInterval time.Duration
 
-	// LeaderTimeout is how long to wait before considering leader dead (default: 15s)
+	// LeaderTimeout is how long a leader can go without renewing its record
+	// before it stops leading (default: 15s). Other instances wait a further
+	// LeaderShutdownGrace + FrequentInterval before taking over.
 	LeaderTimeout time.Duration
+
+	// LeaderShutdownGrace is how long a leader that stopped leading at
+	// LeaderTimeout has to shut down its leader-only work before another
+	// instance can take over (default: a fifth of LeaderTimeout, 3s with the
+	// defaults). Set it above your slowest shutdown. Stop gives
+	// OnLoseLeadership at least this long too, usually much longer, and never
+	// cuts it short.
+	LeaderShutdownGrace time.Duration
 
 	// PeerMode enables HTTP-based leader health checks to reduce S3 operations
 	PeerMode bool
@@ -124,14 +134,19 @@ type ElectorConfig struct {
 	// OnAcquireLeadership is called after successfully claiming leadership in S3.
 	// If this hook returns an error, leadership will be automatically resigned.
 	// This is useful for critical operations like attaching network interfaces.
+	// It should return promptly once ctx is cancelled, because Stop cancels
+	// it and waits for it to return.
 	OnAcquireLeadership func(ctx context.Context) error
 
-	// OnLoseLeadership is called after losing leadership.
-	// Errors are logged but do not prevent leadership transition (best effort cleanup).
-	// This is useful for detaching network interfaces or stopping leader-only services.
-	// Hooks should return promptly once ctx is cancelled, because Stop waits
-	// for a running hook before it finishes. Hooks must not call Stop directly
-	// (see Stop). OnLoseLeadership only runs after OnAcquireLeadership returns.
+	// OnLoseLeadership is called after losing leadership, to shut down
+	// leader-only work, such as detaching network interfaces, stopping
+	// leader-only services, or flushing writes. Errors are logged but don't
+	// prevent the leadership transition. Its ctx is never cancelled, so the
+	// shutdown can run to completion, even during Stop. When renewals fail,
+	// it has LeaderShutdownGrace to finish before another instance can take
+	// over. LeaderShutdownDeadline(ctx) returns that time, so the hook can
+	// decide what to do with work that won't finish by then. Hooks must not call Stop directly (see Stop). OnLoseLeadership
+	// only runs after OnAcquireLeadership returns.
 	OnLoseLeadership func(ctx context.Context) error
 }
 
@@ -163,7 +178,10 @@ func (c *ElectorConfig) Validate() error {
 	if c.PeerTimeout == 0 {
 		c.PeerTimeout = 3 * time.Second
 	}
-	if c.FrequentInterval < 0 || c.InfrequentInterval < 0 || c.LeaderTimeout < 0 || c.PeerTimeout < 0 {
+	if c.LeaderShutdownGrace == 0 {
+		c.LeaderShutdownGrace = c.LeaderTimeout / 5
+	}
+	if c.FrequentInterval < 0 || c.InfrequentInterval < 0 || c.LeaderTimeout < 0 || c.PeerTimeout < 0 || c.LeaderShutdownGrace < 0 {
 		return fmt.Errorf("intervals and timeouts must be positive")
 	}
 	if c.FrequentInterval >= c.LeaderTimeout {

@@ -35,10 +35,12 @@ type S3Elector struct {
 
 	mu       sync.RWMutex
 	isLeader bool
-	// leaseExpires is when other servers may take over, LeaderTimeout after
-	// our last successful write. We stop counting as leader at that point,
-	// even if storage calls are failing or hanging.
-	leaseExpires      time.Time
+	// leaseExpires is when we stop counting as leader, even if storage calls
+	// are failing or hanging: LeaderTimeout after our last successful write.
+	leaseExpires time.Time
+	// shutdownDeadline is when our LeaderShutdownGrace ends, after which other
+	// servers may take over
+	shutdownDeadline  time.Time
 	currentLeaderID   string
 	currentLeaderAddr string
 	lastLeaderSeen    time.Time
@@ -171,9 +173,7 @@ func (e *S3Elector) Stop() error {
 	// while waiting or resigning, so IsLeader and other readers aren't blocked.
 	<-loopDone
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	e.resignLeadership(ctx, wasLeader)
+	e.resignLeadership(context.Background(), wasLeader)
 
 	// Wake anyone waiting for leadership, so they see we've stopped
 	e.mu.Lock()
@@ -314,9 +314,8 @@ func (e *S3Elector) electionLoop(ctx context.Context) {
 		}
 		next := lastCycle.Add(interval)
 		// A leader whose renewals are failing must step down, and run
-		// OnLoseLeadership, as soon as its lease runs out. Followers wait an
-		// extra FrequentInterval past that before taking over, so leaving it
-		// to the next regular cycle would use up their whole margin.
+		// OnLoseLeadership, as soon as its lease runs out. Leaving it to the
+		// next regular cycle would use up the time the hook has to finish.
 		e.mu.RLock()
 		if e.isLeader && e.leaseExpires.Before(next) {
 			next = e.leaseExpires
@@ -422,7 +421,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		// token, or after our lease ran out), claim it below so the acquire
 		// hook runs.
 		if isLeader && ownRecord && leaderActive {
-			expires, err := e.updateLeaderRecord(storageCtx, cfg, leaderRecord.Metadata.ETag)
+			written, err := e.updateLeaderRecord(storageCtx, cfg, leaderRecord.Metadata.ETag)
 			if err != nil {
 				e.logger.Error("Failed to update leader record", "error", err)
 				e.incrementFailureCount()
@@ -431,7 +430,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 			}
 
 			e.mu.Lock()
-			e.leaseExpires = expires
+			e.setLease(cfg, written)
 			e.consecutiveFails = 0
 			e.mu.Unlock()
 			return false
@@ -455,12 +454,9 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 			if shouldCallHook {
 				e.logger.Info("Lost leadership", "currentLeader", leaderRecord.LeaderID)
 
-				// Call OnLoseLeadership hook (outside lock)
-				if cfg.OnLoseLeadership != nil {
-					if err := cfg.OnLoseLeadership(ctx); err != nil {
-						e.logger.Warn("OnLoseLeadership hook failed", "error", err)
-					}
-				}
+				// Another server already holds the record, so there's no
+				// shutdown deadline left to give the hook
+				e.runOnLoseLeadership(ctx, cfg, false)
 			}
 			// A failed peer check may mean the leader is going away, so read
 			// storage every FrequentInterval until a read finds it again.
@@ -471,11 +467,11 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 			e.logger.Info("Leader appears inactive", "leaderID", leaderRecord.LeaderID, "timeSinceUpdate", timeSinceUpdate)
 		}
 
-		// A leader that times out without resigning may not know it yet: it
-		// steps down at its first check after its lease runs out, up to
-		// FrequentInterval later. Wait that long before claiming its record,
-		// so it has stopped by the time we lead.
-		if !isLeader && !ownRecord && !leaderRecord.resigned() && timeSinceUpdate < cfg.LeaderTimeout+cfg.FrequentInterval {
+		// A leader that times out without resigning stops leading at
+		// LeaderTimeout, then has LeaderShutdownGrace to shut down its
+		// leader-only work. Wait that long, plus FrequentInterval for clock
+		// skew, before claiming its record.
+		if !isLeader && !ownRecord && !leaderRecord.resigned() && timeSinceUpdate < cfg.LeaderTimeout+cfg.LeaderShutdownGrace+cfg.FrequentInterval {
 			e.mu.Lock()
 			e.consecutiveFails = 0
 			e.mu.Unlock()
@@ -484,7 +480,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 	}
 
 	// Step 3: No active leader, attempt to become leader
-	expires, err := e.attemptLeadership(storageCtx, cfg, leaderRecord)
+	written, err := e.attemptLeadership(storageCtx, cfg, leaderRecord)
 	if err != nil {
 		e.logger.Warn("Failed to acquire leadership", "error", err)
 		e.incrementFailureCount()
@@ -499,12 +495,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		if wasLeader {
 			e.logger.Info("Lost leadership due to update failure")
 
-			// Call OnLoseLeadership hook
-			if cfg.OnLoseLeadership != nil {
-				if err := cfg.OnLoseLeadership(ctx); err != nil {
-					e.logger.Warn("OnLoseLeadership hook failed", "error", err)
-				}
-			}
+			e.runOnLoseLeadership(ctx, cfg, true)
 		}
 		return false
 	}
@@ -517,7 +508,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		e.isLeader = true
 		e.lastElectionTime = now
 	}
-	e.leaseExpires = expires
+	e.setLease(cfg, written)
 	e.currentLeaderID = cfg.ServerID
 	e.currentLeaderAddr = cfg.ServerAddr
 	e.lastLeaderSeen = now
@@ -541,7 +532,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 				e.mu.Unlock()
 
 				// Clean up and mark the record resigned so others can take over
-				e.resignLeadership(ctx, wasLeader)
+				e.resignLeadership(context.WithoutCancel(ctx), wasLeader)
 				return false
 			}
 		}
@@ -570,8 +561,7 @@ func (e *S3Elector) readLeaderRecord(ctx context.Context, key string) (*LeaderRe
 }
 
 // updateLeaderRecord updates the leader record in storage using conditional
-// write. It returns when our lease expires: other servers count the record as
-// active for LeaderTimeout after the LastUpdated time we write.
+// write. It returns the LastUpdated time it wrote.
 func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, etag string) (time.Time, error) {
 	record := &LeaderRecord{
 		LeaderID:    cfg.ServerID,
@@ -588,7 +578,28 @@ func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, 
 	if err := e.storage.PutIfMatch(ctx, cfg.LockfilePath, data, etag); err != nil {
 		return time.Time{}, err
 	}
-	return record.LastUpdated.Add(cfg.LeaderTimeout), nil
+	return record.LastUpdated, nil
+}
+
+// setLease records when our lease runs out after a successful write at
+// written: we stop leading LeaderTimeout after it, and must have shut down
+// leader-only work LeaderShutdownGrace later. The caller must hold e.mu.
+func (e *S3Elector) setLease(cfg *ElectorConfig, written time.Time) {
+	e.leaseExpires = written.Add(cfg.LeaderTimeout)
+	e.shutdownDeadline = e.leaseExpires.Add(cfg.LeaderShutdownGrace)
+}
+
+// shutdownDeadlineKey is the context key for LeaderShutdownDeadline.
+type shutdownDeadlineKey struct{}
+
+// LeaderShutdownDeadline returns when another instance may take over, for an
+// OnLoseLeadership hook to decide what to do with work that isn't finished by
+// then, such as abandoning a flush. s3lect never cancels the hook's context.
+// ok is false when another instance had already taken over before the hook
+// ran.
+func LeaderShutdownDeadline(ctx context.Context) (deadline time.Time, ok bool) {
+	deadline, ok = ctx.Value(shutdownDeadlineKey{}).(time.Time)
+	return deadline, ok
 }
 
 // attemptLeadership attempts to acquire leadership through conditional writes
@@ -647,10 +658,8 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	lockKey := cfg.LockfilePath
 
 	// Call OnLoseLeadership hook first
-	if wasLeader && cfg.OnLoseLeadership != nil {
-		if err := cfg.OnLoseLeadership(ctx); err != nil {
-			e.logger.Warn("OnLoseLeadership hook failed during resignation", "error", err)
-		}
+	if wasLeader {
+		e.runOnLoseLeadership(ctx, cfg, true)
 	}
 
 	// The hook may have used up (or canceled) the caller's context, so give the
@@ -708,10 +717,24 @@ func (e *S3Elector) stepDownIfLeaseExpired(ctx context.Context, cfg *ElectorConf
 	}
 
 	e.logger.Warn("Lost leadership: lease expired without a successful renewal")
-	if cfg.OnLoseLeadership != nil {
-		if err := cfg.OnLoseLeadership(ctx); err != nil {
-			e.logger.Warn("OnLoseLeadership hook failed", "error", err)
-		}
+	e.runOnLoseLeadership(ctx, cfg, true)
+}
+
+// runOnLoseLeadership runs the OnLoseLeadership hook, if set, with a context
+// that Stop doesn't cancel, so the shutdown, such as flushing writes, can
+// finish. withDeadline adds LeaderShutdownDeadline to the context.
+func (e *S3Elector) runOnLoseLeadership(ctx context.Context, cfg *ElectorConfig, withDeadline bool) {
+	if cfg.OnLoseLeadership == nil {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	if withDeadline {
+		e.mu.RLock()
+		ctx = context.WithValue(ctx, shutdownDeadlineKey{}, e.shutdownDeadline)
+		e.mu.RUnlock()
+	}
+	if err := cfg.OnLoseLeadership(ctx); err != nil {
+		e.logger.Warn("OnLoseLeadership hook failed", "error", err)
 	}
 }
 

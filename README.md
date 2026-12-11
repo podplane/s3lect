@@ -25,7 +25,7 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
 2. **Followers evaluate leader status**:
    - If no lockfile exists → attempt to become leader, using empty ETag
    - If the leader has resigned → attempt to become leader, using last known ETag
-   - If the leader hasn't updated within `LeaderTimeout + FrequentInterval` → attempt to become leader, using last known ETag. The extra `FrequentInterval` gives a leader that doesn't know it has timed out, for example because it's cut off from object storage, time to step down first and avoid a "split-brain" scenario
+   - If the leader hasn't updated within `LeaderTimeout + LeaderShutdownGrace + FrequentInterval` → attempt to become leader, using last known ETag. A leader that can't renew stops leading at `LeaderTimeout`, even if it's cut off from object storage. `LeaderShutdownGrace` gives it time to shut down its leader-only work, and `FrequentInterval` absorbs clock skew, avoiding a "split-brain" scenario
    - If the lockfile is this instance's own, written before it restarted (see `ServerTokenPath`) → take it back straight away
 
 3. **Attempting to become leader**:
@@ -34,9 +34,9 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
 
 4. **Remaining a leader**: 
    - Leaders continuously update their timestamp in object storage every (configurable) interval
-   - If updates keep failing, `IsLeader()` returns false once `LeaderTimeout` has passed since its last successful update, and `OnLoseLeadership` runs at the same time. Other instances wait an extra `FrequentInterval` before taking over, as a margin for clock skew and for `OnLoseLeadership` to finish (see [Clock Synchronization](#clock-synchronization))
+   - If updates keep failing, the leader stops leading once `LeaderTimeout` has passed since its last successful update: `IsLeader()` returns false and `OnLoseLeadership` runs, with `LeaderShutdownGrace` to shut down leader-only work before anyone can take over (see [Clock Synchronization](#clock-synchronization))
 
-5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, then resigns so another instance can take over without waiting for the timeout.
+5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, runs `OnLoseLeadership` to completion, then resigns so another instance can take over without waiting for the timeout.
 
 ### Polling Modes
 
@@ -53,7 +53,7 @@ Followers check on the leader in one of the two modes below. The leader itself a
 - During transitions, followers read object storage every `FrequentInterval`, as above
 - Once they've found an active leader, followers check its health via its HTTPS API every `FrequentInterval` instead of reading storage (see [Peer Communication Protocol](#peer-communication-protocol))
 - If a peer check fails, followers read storage straight away and go back to transitions
-- No storage reads while the leader is healthy, and fast failover (at most `LeaderTimeout + 2 × FrequentInterval`, 25 seconds with the defaults)
+- No storage reads while the leader is healthy, and fast failover (at most `LeaderTimeout + LeaderShutdownGrace + 2 × FrequentInterval`, 28 seconds with the defaults)
 - `InfrequentInterval` isn't used
 - Every instance must serve the peer health endpoint, either with `NewHealthServer` or by adding `NewLeadershipHandler` to an existing HTTPS server
 
@@ -116,7 +116,8 @@ S3lect is configured through the `ElectorConfig` structure:
 - **ServerAddr** (required in peer mode): Network address for peer communication (e.g., "10.0.1.42:8443"). `EnablePeerMode()` returns an error if it isn't set
 - **FrequentInterval**: Leader renewal interval, and follower polling interval during transitions (default: 5s). Must be less than LeaderTimeout
 - **InfrequentInterval**: Follower storage polling interval once a leader is established, when peer mode is off (default: 30s). Must be at least FrequentInterval
-- **LeaderTimeout**: Time before considering leader failed (default: 15s)
+- **LeaderTimeout**: How long a leader can go without renewing its record before it stops leading (default: 15s). Others take over `LeaderShutdownGrace + FrequentInterval` after that
+- **LeaderShutdownGrace**: Time a leader gets after `LeaderTimeout` to shut down leader-only work before another instance can take over; set it above your slowest shutdown (default: `LeaderTimeout / 5`, 3s). `Stop()` gives it at least this long too, and never cuts the shutdown short
 - **PeerMode**: Enable HTTP-based leader health checks (default: false)
 - **PeerHealthPath**: HTTP path for the peer leader health check endpoint (default: "/health/leadership")
 - **PeerTimeout**: Timeout for peer health check requests (default: 3s)
@@ -138,40 +139,31 @@ Pass the storage implementation as `Storage` in `S3ElectorOptions` (required).
 ### Leadership Callbacks
 
 - **OnAcquireLeadership** runs after becoming leader. If it returns an error, the instance resigns.
-- **OnLoseLeadership** runs after losing leadership, always after `OnAcquireLeadership` has returned.
+- **OnLoseLeadership** runs after losing leadership, always after `OnAcquireLeadership` has returned. It should shut down leader-only work. Its `ctx` is never cancelled, so the shutdown, such as flushing writes, can finish, even during `Stop()`. When renewals fail, it has `LeaderShutdownGrace` before another instance can take over. `s3lect.LeaderShutdownDeadline(ctx)` returns that time, so the hook can decide what to do with work that won't finish by then, such as abandoning a flush. The same applies during `Stop()`: the record isn't renewed while the hook runs, so another instance may take over after that deadline. s3lect never stops a hook that overruns, so a shutdown that may outlast it needs its own fencing, such as conditional writes.
 
-Callbacks should return promptly when their `ctx` is cancelled. Don't call `Stop()` from a callback, as it will hang; use `go elector.Stop()` instead.
+`OnAcquireLeadership` should return promptly when its `ctx` is cancelled, as `Stop()` waits for it. Don't call `Stop()` from a callback, as it will hang; use `go elector.Stop()` instead.
 
 ### Clock Synchronization
 
-S3lect relies on instances' clocks agreeing. The leader writes `lastUpdated` using its own wall clock, and other instances compare it with their own wall clocks to decide whether the leader has timed out. The leader measures its own lease on its monotonic clock, so a wall clock step on the leader itself doesn't change when it stops leading.
+S3lect relies on instances' clocks agreeing. The leader stamps its record with `lastUpdated` from its own clock, and followers check that time against their own clocks. The leader times its own lease with a monotonic clock, so if its system clock jumps, it still stops leading on time.
 
-What matters is skew: how far a follower's clock runs ahead of the leader's. When the leader's lease runs out, `LeaderTimeout` after its last update, it stops counting as leader (`IsLeader()` returns false) and runs `OnLoseLeadership` straight away. A follower only takes over once its clock reads `lastUpdated + LeaderTimeout + FrequentInterval`. If its clock is ahead, it takes over that much sooner. So the old and new leaders never overlap while:
+When a leader can't renew its record, it stops leading and runs `OnLoseLeadership` at `lastUpdated + LeaderTimeout`. Followers wait until `lastUpdated + LeaderTimeout + LeaderShutdownGrace + FrequentInterval` before taking over. That gap gives the old leader `LeaderShutdownGrace` to shut down its leader-only work, plus `FrequentInterval` to absorb clock skew.
 
-- **Skew is below `FrequentInterval`** (5 seconds by default), for work gated on `IsLeader()`.
-- **Skew plus the time `OnLoseLeadership` takes to stop leader-only work is below `FrequentInterval`**, for work started and stopped by the hooks.
+If a follower's clock is ahead of the leader's, it takes over early by that amount. Once skew and shutdown time together exceed the gap (8 seconds with the defaults), the old and new leaders can overlap. A follower whose clock is behind just takes over a little later.
 
-With more skew than that, both instances can run leader-only work for the difference. Conditional writes still mean only one instance ever holds the lockfile. A follower's clock running behind the leader's only delays failover.
+Clock skew can't break the lockfile itself. Clocks only decide when a follower tries to take over; conditional writes decide whether it succeeds, so only one instance ever holds the lockfile, and an old leader's next renewal fails once someone else has written it. What skew can cause is overlapping leader-only work. If that work must never overlap, however far clocks drift, guard it with conditional writes of its own, so a leader that's been replaced can't overwrite the new one's data.
 
-#### Expected skew
+S3lect assumes that, with clock synchronization running, instances' clocks are at worst **2 seconds** apart. Chrony or NTP normally keeps them within milliseconds (see [chrony accuracy examples](https://chrony-project.org/examples.html)), with a few known exceptions:
 
-Plan for a worst case of **2 seconds** between instances running clock synchronization:
+- **Mixing time sources:** some providers (AWS, Google) spread a leap second over a day, while most public NTP servers jump by a second. Mixing the two can put instances up to half a second apart (see [leap smear](https://developers.google.com/time/smear)), so use the same kind everywhere. When every clock jumps together, a leap second only delays failover by up to a second.
+- **At boot:** chrony may take a few updates to correct a clock that's more than a second off. Start the application after the clock has synced, for example after `time-sync.target` with `chrony-wait.service` enabled.
+- **Misconfiguration, or a VM that's paused or migrated:** these can leave a clock seconds off (see [avoiding clock drift on VMs](https://www.redhat.com/en/blog/avoiding-clock-drift-vms)). Alert when an instance loses sync or drifts more than a few hundred milliseconds.
 
-- **In normal operation**, chrony or NTP keeps clocks within about a millisecond of a cloud provider's time service, and within a few milliseconds of public NTP servers (see [chrony accuracy examples](https://chrony-project.org/examples.html)).
-- **Mixing leap-smearing time sources** (AWS, Google) with stepping ones (most public NTP servers) puts instances up to about 0.5 seconds apart around a leap second (see [leap smear](https://developers.google.com/time/smear)). Use one kind of source for all instances. A leap second stepped into every clock is otherwise harmless: it only delays failover by up to 1 second.
-- **At boot**, an instance's clock is only stepped into sync after chrony's first few updates, by default when it's more than 1 second off. Start the application after the clock is synchronized, for example by ordering it after `time-sync.target` with `chrony-wait.service` enabled.
-
-Larger offsets come from misconfiguration (no time sync, or ntpd running with `-x`) or from a VM being paused or migrated, which can leave its clock seconds behind until it resyncs (see [avoiding clock drift on VMs](https://www.redhat.com/en/blog/avoiding-clock-drift-vms)). Alert when an instance loses sync or its offset passes a few hundred milliseconds.
-
-The defaults leave 5 seconds of margin, 2.5 times the expected worst case. If you lower `FrequentInterval`, keep it well above 2 seconds plus your `OnLoseLeadership` time.
-
-#### Netsy
-
-Netsy uses the defaults (`FrequentInterval` 5 seconds, `LeaderTimeout` 15 seconds) and starts and stops its Elector work in the hooks. Its `OnLoseLeadership` cancels that work and returns straight away, so Netsy tolerates just under 5 seconds of skew, minus the time its Elector loops take to notice the cancellation.
+The default `FrequentInterval` of 5 seconds is 2.5 times that worst case. If you lower it, keep it well above 2 seconds. For example, Netsy uses the defaults and its `OnLoseLeadership` returns straight away, so it can tolerate just under 8 seconds of skew.
 
 ## Operational Characteristics
 
-- **Failover time**: after a leader crashes, with the defaults, 20-25 seconds in peer mode (`LeaderTimeout + FrequentInterval`, plus up to one `FrequentInterval` to notice) and 20-45 seconds without it (up to `LeaderTimeout + InfrequentInterval`); after a leader resigns, at a follower's next check (`FrequentInterval` in peer mode, `InfrequentInterval` without it)
+- **Failover time**: after a leader crashes, with the defaults, 23-28 seconds in peer mode (`LeaderTimeout + LeaderShutdownGrace + FrequentInterval`, plus up to one `FrequentInterval` to notice) and 23-45 seconds without it (up to `LeaderTimeout + InfrequentInterval`); after a leader resigns, at a follower's next check (`FrequentInterval` in peer mode, `InfrequentInterval` without it)
 - **Scalability**: Follower count doesn't significantly impact leader object storage operations in peer mode
 - **Dependencies**: Only requires object storage, standard HTTP client, and synchronized clocks (see [Clock Synchronization](#clock-synchronization))
 

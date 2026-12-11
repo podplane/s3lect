@@ -49,8 +49,9 @@ func (s *resignationStorage) PutIfMatch(ctx context.Context, key string, data []
 }
 
 // TestResignationAfterHookCancellation checks that resigning still works when
-// the OnLoseLeadership hook cancels its context: storage calls get a fresh
-// timeout, but we still never overwrite a record owned by another server.
+// the caller's context is cancelled while OnLoseLeadership runs: the hook
+// itself isn't cancelled, storage calls get a fresh timeout, and we still
+// never overwrite a record owned by another server.
 func TestResignationAfterHookCancellation(t *testing.T) {
 	const interval = 2 * time.Second
 	for _, scenario := range []string{"owned", "different owner", "same ID, other instance", "concurrent takeover"} {
@@ -126,13 +127,13 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 					LockfilePath: key, ServerID: "server-1", ServerAddr: "localhost:8443",
 					FrequentInterval: interval, ServerTokenPath: tokenPath,
 					OnLoseLeadership: func(ctx context.Context) error {
-						if ctx != hookCtx {
-							t.Fatal("hook context changed")
-						}
 						cancel()
+						if ctx.Err() != nil {
+							t.Fatal("hook context was cancelled with the caller's")
+						}
 						hookReturned = true
 						hookFinished = time.Now()
-						return ctx.Err()
+						return nil
 					},
 				},
 			})
@@ -174,12 +175,14 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 }
 
 // TestTakeoverWait checks that a server doesn't claim the record of a leader
-// that timed out without resigning until another FrequentInterval has passed,
-// so that leader has time to step down. Until then it writes nothing. When
+// that timed out without resigning until LeaderShutdownGrace +
+// FrequentInterval more has passed, so that leader has time to shut down.
+// Until then it writes nothing. When
 // it does claim, or when no other leader can be running, it leads straight
 // away.
 func TestTakeoverWait(t *testing.T) {
-	const interval, timeout = 100 * time.Millisecond, 300 * time.Millisecond
+	const interval, timeout, grace = 100 * time.Millisecond, 300 * time.Millisecond, 50 * time.Millisecond
+	waitedOut := timeout + grace + interval
 	now := time.Now()
 	for _, tc := range []struct {
 		name   string
@@ -190,8 +193,8 @@ func TestTakeoverWait(t *testing.T) {
 		{"resigned", &LeaderRecord{LeaderID: "server-2", LastUpdated: now, ResignedAt: &now}, false},
 		{"resigned before v1.1.0", &LeaderRecord{LeaderID: "server-2"}, false},
 		{"just timed out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-timeout)}, true},
-		{"almost waited out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-timeout - interval + 20*time.Millisecond)}, true},
-		{"waited out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-timeout - interval)}, false},
+		{"almost waited out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-waitedOut + 20*time.Millisecond)}, true},
+		{"waited out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-waitedOut)}, false},
 		// Written by another instance with our ID, or by a version without tokens
 		{"our ID, just timed out", &LeaderRecord{LeaderID: "server-1", LeaderToken: "token-2", LastUpdated: now.Add(-timeout)}, true},
 		// Written by this instance before it restarted
@@ -200,7 +203,7 @@ func TestTakeoverWait(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			acquired := 0
 			elector, store := newCountingElector(t, tc.record, ElectorConfig{
-				FrequentInterval: interval, LeaderTimeout: timeout, ServerTokenPath: writeTokenFile(t, "token-1"),
+				FrequentInterval: interval, LeaderTimeout: timeout, LeaderShutdownGrace: grace, ServerTokenPath: writeTokenFile(t, "token-1"),
 				OnAcquireLeadership: func(context.Context) error { acquired++; return nil },
 			})
 			if elector.performElectionCycle(context.Background(), false) {
@@ -1413,16 +1416,17 @@ func TestPeerModeIgnoresInfrequentInterval(t *testing.T) {
 
 // TestLeaseFencing checks that a leader that can't renew its record stops
 // counting as leader, and runs OnLoseLeadership, as soon as its lease runs
-// out, so it has stopped well before another server may take over. It must
-// run OnAcquireLeadership again when it later takes back leadership.
+// out, so the hook gets all of LeaderShutdownGrace before another server may
+// take over. It must run OnAcquireLeadership again when it later takes back
+// leadership.
 func TestLeaseFencing(t *testing.T) {
-	const leaderTimeout = 200 * time.Millisecond
+	const leaderTimeout = 300 * time.Millisecond
 	for _, failure := range []string{"failed renewals", "failed reads", "hung storage"} {
 		t.Run(failure, func(t *testing.T) {
 			acquired := make(chan struct{}, 2)
 			lost := make(chan time.Time, 2)
 			// Cycles run 150ms apart, so the regular cycle after the lease
-			// runs out comes up to 100ms later. Neither IsLeader nor
+			// runs out comes up to 150ms later. Neither IsLeader nor
 			// OnLoseLeadership may wait for it.
 			elector, store := newCountingElector(t, nil, ElectorConfig{
 				FrequentInterval: 150 * time.Millisecond, LeaderTimeout: leaderTimeout,
@@ -1449,9 +1453,8 @@ func TestLeaseFencing(t *testing.T) {
 			// Let any write already under way finish. The lease then runs
 			// out LeaderTimeout after the last successful write started.
 			time.Sleep(20 * time.Millisecond)
-			leaseExpiry := time.Unix(0, store.lastPut.Load()).Add(leaderTimeout)
-			leaseEnd := leaseExpiry.Add(10 * time.Millisecond)
-			for time.Now().Before(leaseEnd) {
+			stepDownAt := time.Unix(0, store.lastPut.Load()).Add(leaderTimeout)
+			for time.Now().Before(stepDownAt.Add(10 * time.Millisecond)) {
 				time.Sleep(5 * time.Millisecond)
 			}
 			if elector.IsLeader() || elector.GetLeadershipStatus().IsLeader {
@@ -1459,7 +1462,7 @@ func TestLeaseFencing(t *testing.T) {
 			}
 			select {
 			case at := <-lost:
-				if late := at.Sub(leaseExpiry); late > 50*time.Millisecond {
+				if late := at.Sub(stepDownAt); late > 50*time.Millisecond {
 					t.Fatalf("OnLoseLeadership ran %s after the lease ran out, want straight away", late)
 				}
 			case <-time.After(time.Second):
@@ -1548,4 +1551,134 @@ func TestWaitForLeadership(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Stop didn't wake a waiter")
 	}
+}
+
+// TestStopLetsLoseHookFinish checks that Stop doesn't cancel an
+// OnLoseLeadership hook that's already running, so cleanup (e.g. flushing
+// object storage writes) can finish, and that Stop waits for it.
+func TestStopLetsLoseHookFinish(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var hookCtxErr error
+	elector, store := newCountingElector(t, nil, ElectorConfig{
+		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 100 * time.Millisecond,
+		OnLoseLeadership: func(ctx context.Context) error {
+			close(entered)
+			<-release
+			hookCtxErr = ctx.Err()
+			return nil
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := elector.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := elector.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lose leadership in the election loop, then Stop while the hook runs
+	store.failPuts.Store(true)
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("OnLoseLeadership never ran")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		_ = elector.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while OnLoseLeadership was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	if hookCtxErr != nil {
+		t.Fatalf("OnLoseLeadership context was cancelled: %v", hookCtxErr)
+	}
+}
+
+// TestLeaderShutdownDeadline checks the deadline OnLoseLeadership gets:
+// LeaderTimeout + LeaderShutdownGrace after the last successful renewal, both
+// when renewals fail and on Stop, and none when another instance had already
+// taken over.
+func TestLeaderShutdownDeadline(t *testing.T) {
+	const leaderTimeout, grace = 300 * time.Millisecond, 100 * time.Millisecond
+	type result struct {
+		deadline time.Time
+		ok       bool
+	}
+	newElector := func(t *testing.T) (*S3Elector, *countingStorage, chan result) {
+		results := make(chan result, 1)
+		elector, store := newCountingElector(t, nil, ElectorConfig{
+			FrequentInterval: 50 * time.Millisecond, LeaderTimeout: leaderTimeout, LeaderShutdownGrace: grace,
+			OnLoseLeadership: func(ctx context.Context) error {
+				deadline, ok := LeaderShutdownDeadline(ctx)
+				results <- result{deadline, ok}
+				return nil
+			},
+		})
+		return elector, store, results
+	}
+	// The record's LastUpdated is taken just before the write starts
+	checkDeadline := func(t *testing.T, store *countingStorage, got result) {
+		t.Helper()
+		want := time.Unix(0, store.lastPut.Load()).Add(leaderTimeout + grace)
+		if !got.ok || got.deadline.After(want) || got.deadline.Before(want.Add(-20*time.Millisecond)) {
+			t.Fatalf("got deadline %v (ok %v), want just before %v", got.deadline, got.ok, want)
+		}
+	}
+
+	for _, how := range []string{"renewals fail", "stop"} {
+		t.Run(how, func(t *testing.T) {
+			elector, store, results := newElector(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := elector.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = elector.Stop() }()
+			if err := elector.WaitForLeadership(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if how == "stop" {
+				_ = elector.Stop()
+			} else {
+				store.failPuts.Store(true)
+			}
+			select {
+			case got := <-results:
+				checkDeadline(t, store, got)
+			case <-ctx.Done():
+				t.Fatal("OnLoseLeadership never ran")
+			}
+		})
+	}
+
+	t.Run("already taken over", func(t *testing.T) {
+		elector, store, results := newElector(t)
+		elector.performElectionCycle(context.Background(), false)
+		if !elector.IsLeader() {
+			t.Fatal("should lead with no existing record")
+		}
+		_, etag, err := store.Get(context.Background(), "leader.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(LeaderRecord{LeaderID: "server-2", LastUpdated: time.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Storage.PutIfMatch(context.Background(), "leader.json", data, etag); err != nil {
+			t.Fatal(err)
+		}
+		elector.performElectionCycle(context.Background(), false)
+		if got := <-results; got.ok {
+			t.Fatalf("got deadline %v after another instance took over, want none", got.deadline)
+		}
+	})
 }
