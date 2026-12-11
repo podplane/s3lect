@@ -36,7 +36,7 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
    - Leaders continuously update their timestamp in object storage every (configurable) interval
    - If updates keep failing, the leader stops leading once `LeaderTimeout` has passed since its last successful update: `IsLeader()` returns false and `OnLoseLeadership` runs, with `LeaderShutdownGrace` to shut down leader-only work before anyone can take over (see [Clock Synchronization](#clock-synchronization))
 
-5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, runs `OnLoseLeadership` to completion, then resigns so another instance can take over without waiting for the timeout.
+5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, runs `OnLoseLeadership` to completion, then resigns so another instance can take over without waiting for the timeout. Cancelling the context passed to `Start()` shuts down the same way, stepping down once any in-progress check has returned. `Start()` returns an error until shutdown has finished.
 
 6. **Resigning**: `Resign()` gives up leadership but keeps the instance in the election, for example when it can't do the leader's work. It steps down straight away, runs `OnLoseLeadership`, and marks the lockfile resigned so another instance takes over at its next check. The instance won't claim leadership again until every follower has had a chance to: at least `LeaderTimeout`, and one follower check interval (`FrequentInterval` in peer mode, `InfrequentInterval` otherwise) plus `FrequentInterval`. That's 15 seconds with the defaults in peer mode, and 35 seconds without it.
 
@@ -86,7 +86,7 @@ When a leader resigns, it adds a `resignedAt` timestamp so others can take over 
 When peer mode is enabled, followers that have found an active leader will, every `FrequentInterval`:
 
 1. **Attempt peer health check**: HTTPS GET to `https://{leaderAddr}{peerHealthPath}` using cached leader address (default peer health path: `/health/leadership`)
-2. **On success**: Use the leader data from peer response, skip storage read entirely, continue peer checks  
+2. **On success**: If the response's `leaderToken` matches the one in the last storage read, use the leader data from peer response, skip storage read entirely, continue peer checks. A different token means another instance now has that address, so treat it as a failure
 3. **On failure**: Fall back to storage read to get current leader info, switch to frequent interval with direct storage polling, and return to peer checks once a storage read finds the leader again
 
 The peer health endpoint returns the same JSON fields as the object storage record (as described in the previous section above), with `lastUpdated` set to the time of the response. An instance that isn't leading responds with 404 instead.
@@ -126,7 +126,9 @@ S3lect is configured through the `ElectorConfig` structure:
 - **PeerCACert**: CA certificate for validating peers' HTTPS certificates
 - **OnAcquireLeadership** / **OnLoseLeadership**: Leadership callbacks (see below)
 
-`UpdateConfig()` applies new settings to a running elector, and new intervals take effect straight away. `LockfilePath` and `ServerID` can't change while the elector is running.
+`UpdateConfig()` applies new settings to a running elector, and new intervals take effect straight away. `LockfilePath` and `ServerID` can't change while the elector is running. It replaces the hooks too, but losing the current leadership still runs the `OnLoseLeadership` hook the instance became leader with.
+
+**Every instance in an election must use the same `FrequentInterval`, `LeaderTimeout` and `LeaderShutdownGrace`.** Followers time the leader with their own settings, so a mismatch, even partway through a rolling change, can let two instances lead at once.
 
 ## Integration Requirements
 
@@ -135,6 +137,8 @@ S3lect is configured through the `ElectorConfig` structure:
 S3lect requires a storage implementation providing:
 - `Get(ctx, key)` - Read object and return it with its ETag
 - `PutIfMatch(ctx, key, data, etag)` - Conditional put operation (using ETag from `Get`). An empty ETag means the object must not exist yet (If-None-Match: *)
+
+Both must return promptly once `ctx` is cancelled or past its deadline, as s3lect relies on this to step down and fail over on time.
 
 Pass the storage implementation as `Storage` in `S3ElectorOptions` (required).
 
@@ -165,7 +169,7 @@ The default `FrequentInterval` of 5 seconds is 2.5 times that worst case. If you
 
 ## Operational Characteristics
 
-- **Failover time**: after a leader crashes, with the defaults, 23-28 seconds in peer mode (`LeaderTimeout + LeaderShutdownGrace + FrequentInterval`, plus up to one `FrequentInterval` to notice) and 23-45 seconds without it (up to `LeaderTimeout + InfrequentInterval`); after a leader resigns, at a follower's next check (`FrequentInterval` in peer mode, `InfrequentInterval` without it)
+- **Failover time**: assuming storage calls and peer checks respond promptly, after a leader crashes, with the defaults, 23-28 seconds in peer mode (`LeaderTimeout + LeaderShutdownGrace + FrequentInterval`, plus up to one `FrequentInterval` to notice) and 23-45 seconds without it (up to `LeaderTimeout + InfrequentInterval`); after a leader resigns, at a follower's next check (`FrequentInterval` in peer mode, `InfrequentInterval` without it). A peer check that hangs adds up to `3 × PeerTimeout + 1.1s`, and a storage call that hangs adds up to `LeaderTimeout`, after which followers give up on it
 - **Scalability**: Follower count doesn't significantly impact leader object storage operations in peer mode
 - **Dependencies**: Only requires object storage, standard HTTP client, and synchronized clocks (see [Clock Synchronization](#clock-synchronization))
 

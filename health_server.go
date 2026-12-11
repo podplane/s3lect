@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -27,9 +28,12 @@ import (
 
 // HealthServer provides the peer health endpoint for leader election
 type HealthServer struct {
-	server  *http.Server
-	elector Elector
-	logger  *slog.Logger
+	// newServer creates the HTTPS server for each Start, as a server can't
+	// be reused after Shutdown
+	newServer func() *http.Server
+	server    *http.Server
+	elector   Elector
+	logger    *slog.Logger
 
 	mu      sync.RWMutex
 	started bool
@@ -79,17 +83,18 @@ func NewHealthServer(config HealthServerConfig) (*HealthServer, error) {
 	healthPath := config.Elector.GetConfig().PeerHealthPath
 	mux.HandleFunc(healthPath, NewLeadershipHandler(config.Elector, config.Logger))
 
-	// Create HTTPS server
-	hs.server = &http.Server{
-		Addr:    config.BindAddress,
-		Handler: mux,
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{config.Certificate},
-			MinVersion:   tls.VersionTLS12,
-		},
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		IdleTimeout:  60 * time.Second,
+	hs.newServer = func() *http.Server {
+		return &http.Server{
+			Addr:    config.BindAddress,
+			Handler: mux,
+			TLSConfig: &tls.Config{
+				Certificates: []tls.Certificate{config.Certificate},
+				MinVersion:   tls.VersionTLS12,
+			},
+			ReadTimeout:  10 * time.Second,
+			WriteTimeout: 10 * time.Second,
+			IdleTimeout:  60 * time.Second,
+		}
 	}
 
 	return hs, nil
@@ -104,12 +109,19 @@ func (hs *HealthServer) Start(ctx context.Context) error {
 		return fmt.Errorf("health server already started")
 	}
 
+	// Bind before returning, so a port that's in use is reported to the
+	// caller
+	server := hs.newServer()
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", server.Addr, err)
+	}
+	hs.server = server
 	hs.started = true
-	hs.logger.Info("Starting leader health server", "addr", hs.server.Addr)
+	hs.logger.Info("Starting leader health server", "addr", listener.Addr())
 
-	// Start server in goroutine
 	go func() {
-		if err := hs.server.ListenAndServeTLS("", ""); err != nil && err != http.ErrServerClosed {
+		if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
 			hs.logger.Error("Health server error", "error", err)
 		}
 	}()
@@ -172,6 +184,7 @@ func NewLeadershipHandler(elector Elector, logger *slog.Logger) http.HandlerFunc
 		leaderRecord := LeaderRecord{
 			LeaderID:    status.LeaderID,
 			LeaderAddr:  status.LeaderAddr,
+			LeaderToken: status.LeaderToken,
 			LastUpdated: time.Now(),
 		}
 

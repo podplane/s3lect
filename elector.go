@@ -13,7 +13,10 @@ import (
 
 // Elector handles leader election for a distributed system
 type Elector interface {
-	// Start begins the leader election process
+	// Start begins the leader election process. It returns an error if the
+	// elector is already running, or still stopping. Cancelling ctx shuts
+	// the elector down as Stop does, stepping down once any running election
+	// check returns.
 	Start(ctx context.Context) error
 
 	// Stop stops the leader election process. IsLeader returns false as soon
@@ -21,7 +24,8 @@ type Elector interface {
 	// (including a running OnAcquireLeadership) and waits for it to finish.
 	// Finally, if this instance was the leader, it runs OnLoseLeadership to
 	// completion and gives up the lock, which takes as long as the hook plus
-	// up to one FrequentInterval. Don't call Stop from a hook, as it would
+	// up to one FrequentInterval. Calls made while it's already stopping
+	// wait for the same shutdown. Don't call Stop from a hook, as it would
 	// wait for itself forever; use `go elector.Stop()` instead.
 	Stop() error
 
@@ -63,7 +67,9 @@ type Elector interface {
 
 	// UpdateConfig allows dynamic reconfiguration of the elector. New
 	// intervals take effect straight away. LockfilePath and ServerID can't
-	// change once the elector has started.
+	// change once the elector has started. It replaces the whole config,
+	// including the hooks, but losing the current leadership still runs the
+	// OnLoseLeadership hook this instance became leader with.
 	UpdateConfig(newConfig ElectorConfig) error
 
 	// GetConfig returns the current configuration
@@ -77,6 +83,7 @@ type LeadershipStatus struct {
 	IsLeader         bool      `json:"isLeader"`
 	LeaderID         string    `json:"leaderID"`
 	LeaderAddr       string    `json:"leaderAddr"`
+	LeaderToken      string    `json:"leaderToken,omitempty"`
 	LeaderLastSeen   time.Time `json:"leaderLastSeen"`
 	LastElectionTime time.Time `json:"lastElectionTime"`
 	ConsecutiveFails int       `json:"consecutiveFails"`

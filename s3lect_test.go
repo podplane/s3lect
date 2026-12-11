@@ -6,10 +6,13 @@ package s3lect
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -140,6 +143,7 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			elector.onLose = elector.config.OnLoseLeadership
 			elector.resignLeadership(hookCtx, true)
 			if storageCtx == nil {
 				t.Fatal("resignation never read the leader record")
@@ -218,6 +222,16 @@ func TestTakeoverWait(t *testing.T) {
 			}
 		})
 	}
+}
+
+// storedRecord reads the leader record from s.
+func storedRecord(s Storage) (LeaderRecord, error) {
+	var record LeaderRecord
+	data, _, err := s.Get(context.Background(), "leader.json")
+	if err == nil {
+		err = json.Unmarshal(data, &record)
+	}
+	return record, err
 }
 
 // writeTokenFile writes an server token file and returns its path.
@@ -347,8 +361,18 @@ func TestStopWaitsForElectionCycle(t *testing.T) {
 // TestStopDuringAcquireHook checks what happens when Stop is called while
 // OnAcquireLeadership is still running: IsLeader turns false straight away,
 // the hook's context is cancelled, OnLoseLeadership runs once and only after
-// the acquire hook returns, and the record ends up resigned.
+// the acquire hook returns, and the record ends up resigned, only after
+// OnLoseLeadership. That holds whether the hook ignores the cancellation or
+// returns its error.
 func TestStopDuringAcquireHook(t *testing.T) {
+	for _, returnCtxErr := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returns ctx error %v", returnCtxErr), func(t *testing.T) {
+			testStopDuringAcquireHook(t, returnCtxErr)
+		})
+	}
+}
+
+func testStopDuringAcquireHook(t *testing.T, returnCtxErr bool) {
 	store, err := NewMockStorage(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -370,10 +394,16 @@ func TestStopDuringAcquireHook(t *testing.T) {
 				<-release
 				acquireCtxErr = ctx.Err()
 				events = append(events, "acquire")
+				if returnCtxErr {
+					return ctx.Err()
+				}
 				return nil
 			},
 			OnLoseLeadership: func(context.Context) error {
 				events = append(events, "lose")
+				if record, err := storedRecord(store); err != nil || record.resigned() {
+					t.Errorf("record resigned before OnLoseLeadership ran (error %v)", err)
+				}
 				return nil
 			},
 		},
@@ -1230,6 +1260,18 @@ func TestElectionCycleStability(t *testing.T) {
 		}
 	})
 
+	t.Run("hung read gives up after LeaderTimeout", func(t *testing.T) {
+		elector, store := newCountingElector(t, otherLeader(0), ElectorConfig{FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 100 * time.Millisecond})
+		store.hang.Store(true)
+		start := time.Now()
+		if elector.performElectionCycle(ctx, true) {
+			t.Fatal("a hung read should go frequent")
+		}
+		if took := time.Since(start); took < 100*time.Millisecond || took > time.Second {
+			t.Fatalf("hung read took %s, want LeaderTimeout", took)
+		}
+	})
+
 	t.Run("storage error stays frequent then recovers", func(t *testing.T) {
 		elector, store := newCountingElector(t, otherLeader(0), ElectorConfig{})
 		store.failGets.Store(true)
@@ -1247,14 +1289,19 @@ func TestElectionCycleStability(t *testing.T) {
 // leader, and that a failed peer check reads storage and goes frequent.
 func TestPeerModeStableFollower(t *testing.T) {
 	var requests atomic.Int32
-	var down atomic.Bool
+	var down, otherLeader atomic.Bool
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		if down.Load() {
 			http.Error(w, "down", http.StatusInternalServerError)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(LeaderRecord{LeaderID: "server-2", LeaderAddr: r.Host, LastUpdated: time.Now()})
+		record := LeaderRecord{LeaderID: "server-2", LeaderAddr: r.Host, LeaderToken: "token-2", LastUpdated: time.Now()}
+		if otherLeader.Load() {
+			// The address now belongs to the leader of another election
+			record.LeaderToken = "token-3"
+		}
+		_ = json.NewEncoder(w).Encode(record)
 	}))
 	defer server.Close()
 	addr := strings.TrimPrefix(server.URL, "https://")
@@ -1262,7 +1309,7 @@ func TestPeerModeStableFollower(t *testing.T) {
 
 	ctx := context.Background()
 	elector, store := newCountingElector(t,
-		&LeaderRecord{LeaderID: "server-2", LeaderAddr: addr, LastUpdated: time.Now()},
+		&LeaderRecord{LeaderID: "server-2", LeaderAddr: addr, LeaderToken: "token-2", LastUpdated: time.Now()},
 		ElectorConfig{PeerMode: true, PeerCACert: caCert})
 	check := func(stable, wantStable bool, wantGets, wantRequests int32) {
 		t.Helper()
@@ -1280,6 +1327,8 @@ func TestPeerModeStableFollower(t *testing.T) {
 	check(true, false, 2, 4) // three failed attempts, then storage, then frequent
 	down.Store(false)
 	check(false, true, 3, 4) // the next frequent cycle reads storage directly
+	otherLeader.Store(true)
+	check(true, false, 4, 5) // a leader with another token isn't ours, so read storage
 	if elector.IsLeader() {
 		t.Fatal("follower should not take over a leader that's still in storage")
 	}
@@ -1366,7 +1415,7 @@ func TestPeerModeIgnoresInfrequentInterval(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		_ = json.NewEncoder(w).Encode(LeaderRecord{LeaderID: "server-1", LeaderAddr: r.Host, LastUpdated: time.Now()})
+		_ = json.NewEncoder(w).Encode(LeaderRecord{LeaderID: "server-1", LeaderAddr: r.Host, LeaderToken: "token-1", LastUpdated: time.Now()})
 	}))
 	defer server.Close()
 	caCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
@@ -1377,7 +1426,7 @@ func TestPeerModeIgnoresInfrequentInterval(t *testing.T) {
 	}
 	newElector := func(id, addr string, store Storage) *S3Elector {
 		elector, err := NewS3Elector(S3ElectorOptions{Storage: store, Config: &ElectorConfig{
-			LockfilePath: "leader.json", ServerID: id, ServerAddr: addr,
+			LockfilePath: "leader.json", ServerID: id, ServerAddr: addr, ServerTokenPath: writeTokenFile(t, "token-"+strings.TrimPrefix(id, "server-")),
 			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: 10 * time.Second, LeaderTimeout: 200 * time.Millisecond,
 			PeerMode: true, PeerCACert: caCert,
 		}})
@@ -1696,12 +1745,21 @@ func TestResign(t *testing.T) {
 		t.Helper()
 		var acquired, lost atomic.Int32
 		var elector *S3Elector
-		elector, store := newCountingElector(t, nil, ElectorConfig{
+		var store *countingStorage
+		elector, store = newCountingElector(t, nil, ElectorConfig{
 			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: infrequent, LeaderTimeout: leaderTimeout,
 			OnAcquireLeadership: func(context.Context) error {
 				return onAcquire(elector, int(acquired.Add(1)))
 			},
-			OnLoseLeadership: func(context.Context) error { lost.Add(1); return nil },
+			OnLoseLeadership: func(context.Context) error {
+				lost.Add(1)
+				// Another instance could take over a resigned record while
+				// we're still cleaning up
+				if record, err := storedRecord(store); err != nil || record.resigned() {
+					t.Errorf("record resigned before OnLoseLeadership ran (error %v)", err)
+				}
+				return nil
+			},
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		t.Cleanup(cancel)
@@ -1787,6 +1845,20 @@ func TestResign(t *testing.T) {
 		checkPaused(t, elector, acquired, time.Unix(0, failedAt.Load()))
 	})
 
+	t.Run("called from OnAcquireLeadership, which then fails", func(t *testing.T) {
+		elector, store, _, lost := run(t, func(e *S3Elector, call int) error {
+			if call == 1 {
+				e.Resign()
+				return errors.New("bootstrap failed")
+			}
+			return nil
+		})
+		waitFor(t, "the record to be resigned", func() bool { return lost.Load() == 1 && recordResigned(t, store) })
+		if elector.IsLeader() || lost.Load() != 1 {
+			t.Fatalf("got IsLeader %v and %d OnLoseLeadership calls, want false and 1", elector.IsLeader(), lost.Load())
+		}
+	})
+
 	t.Run("pause covers a follower check", func(t *testing.T) {
 		cfg := ElectorConfig{FrequentInterval: 5 * time.Second, InfrequentInterval: 30 * time.Second, LeaderTimeout: 15 * time.Second}
 		if got := resignPause(&cfg); got != 35*time.Second {
@@ -1808,9 +1880,9 @@ func TestResign(t *testing.T) {
 				// Stop has to run the hook Resign owes
 				for {
 					e.mu.RLock()
-					started := e.started
+					stopping := e.stopDone != nil
 					e.mu.RUnlock()
-					if !started {
+					if stopping {
 						break
 					}
 					time.Sleep(time.Millisecond)
@@ -1824,4 +1896,218 @@ func TestResign(t *testing.T) {
 			t.Fatalf("got IsLeader %v and %d OnLoseLeadership calls, want false and 1", elector.IsLeader(), lost.Load())
 		}
 	})
+}
+
+// lateAckStorage commits writes straight away, then acknowledges them late
+type lateAckStorage struct {
+	Storage
+	delay time.Duration
+}
+
+func (s *lateAckStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
+	err := s.Storage.PutIfMatch(ctx, key, data, etag)
+	time.Sleep(s.delay)
+	return err
+}
+
+// TestLateClaimAcknowledgement checks that a claim acknowledged after its
+// lease ran out doesn't lead, as another instance may already have taken
+// over, and that the next claim acknowledged in time does.
+func TestLateClaimAcknowledgement(t *testing.T) {
+	mock, err := NewMockStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &lateAckStorage{Storage: mock, delay: 150 * time.Millisecond}
+	acquired := 0
+	elector, err := NewS3Elector(S3ElectorOptions{Storage: store, Config: &ElectorConfig{
+		LockfilePath: "leader.json", ServerID: "server-1",
+		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 100 * time.Millisecond,
+		OnAcquireLeadership: func(context.Context) error { acquired++; return nil },
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	elector.performElectionCycle(context.Background(), false)
+	if elector.IsLeader() || acquired != 0 {
+		t.Fatalf("led after a late acknowledgement: IsLeader %v, %d acquire hook calls", elector.IsLeader(), acquired)
+	}
+	store.delay = 0
+	elector.performElectionCycle(context.Background(), false)
+	if !elector.IsLeader() || acquired != 1 {
+		t.Fatalf("should lead once a claim is acknowledged in time: IsLeader %v, %d acquire hook calls", elector.IsLeader(), acquired)
+	}
+}
+
+// TestStartDuringStop checks that Start fails while Stop is still shutting
+// down, that a second Stop waits for the same shutdown, and that Start works
+// once it has finished.
+func TestStartDuringStop(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	elector, store := newCountingElector(t, nil, ElectorConfig{
+		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
+		OnLoseLeadership: func(context.Context) error {
+			entered <- struct{}{}
+			<-release
+			return nil
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := elector.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := elector.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	stopped := make(chan struct{}, 2)
+	go func() { _ = elector.Stop(); stopped <- struct{}{} }()
+	<-entered
+	go func() { _ = elector.Stop(); stopped <- struct{}{} }()
+	if err := elector.Start(ctx); err == nil {
+		t.Fatal("Start succeeded while Stop was still shutting down")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while OnLoseLeadership was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	<-stopped
+	if record, err := storedRecord(store); err != nil || !record.resigned() {
+		t.Fatalf("record not resigned after Stop: %+v (error %v)", record, err)
+	}
+
+	if err := elector.Start(ctx); err != nil {
+		t.Fatalf("Start after Stop finished: %v", err)
+	}
+	defer func() { _ = elector.Stop() }()
+	if err := elector.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestStartContextCancel checks that cancelling Start's ctx shuts down just
+// as Stop does: OnLoseLeadership runs, the record is resigned, and Start
+// can be called again.
+func TestStartContextCancel(t *testing.T) {
+	var lost atomic.Int32
+	elector, store := newCountingElector(t, nil, ElectorConfig{
+		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
+		OnLoseLeadership: func(context.Context) error { lost.Add(1); return nil },
+	})
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	if err := elector.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := elector.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cancelRun()
+	for {
+		elector.mu.RLock()
+		started := elector.started
+		elector.mu.RUnlock()
+		if !started {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("cancelling Start's ctx never shut the elector down")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if record, err := storedRecord(store); err != nil || !record.resigned() || lost.Load() != 1 || elector.IsLeader() {
+		t.Fatalf("got record %+v (error %v), %d OnLoseLeadership calls, IsLeader %v; want resigned, 1, false",
+			record, err, lost.Load(), elector.IsLeader())
+	}
+	if err := elector.Start(ctx); err != nil {
+		t.Fatalf("Start after its ctx was cancelled: %v", err)
+	}
+	_ = elector.Stop()
+}
+
+// TestConfigOwnership checks that the elector keeps its own copy of the
+// config, and that losing leadership runs the OnLoseLeadership hook it
+// became leader with, even after UpdateConfig removes it.
+func TestConfigOwnership(t *testing.T) {
+	var lost atomic.Int32
+	cfg := &ElectorConfig{
+		LockfilePath: "leader.json", ServerID: "server-1",
+		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
+		OnLoseLeadership: func(context.Context) error { lost.Add(1); return nil },
+	}
+	elector, err := NewS3Elector(S3ElectorOptions{Storage: NewMock(), Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.LockfilePath = "changed.json"
+	if got := elector.GetConfig().LockfilePath; got != "leader.json" {
+		t.Fatalf("changing the caller's config changed the elector's lockfile path to %q", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := elector.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := elector.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newConfig := elector.GetConfig()
+	newConfig.OnLoseLeadership = nil
+	if err := elector.UpdateConfig(*newConfig); err != nil {
+		t.Fatal(err)
+	}
+	_ = elector.Stop()
+	if lost.Load() != 1 {
+		t.Fatalf("OnLoseLeadership ran %d times after UpdateConfig removed it, want 1", lost.Load())
+	}
+}
+
+// TestHealthServerStart checks that Start reports a port that's in use, and
+// that the server can be stopped and started again.
+func TestHealthServerStart(t *testing.T) {
+	busy := httptest.NewTLSServer(http.NotFoundHandler())
+	defer busy.Close()
+	elector, _ := newCountingElector(t, nil, ElectorConfig{})
+	newServer := func(addr string) *HealthServer {
+		hs, err := NewHealthServer(HealthServerConfig{BindAddress: addr, Certificate: busy.TLS.Certificates[0], Elector: elector})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hs
+	}
+	if err := newServer(busy.Listener.Addr().String()).Start(context.Background()); err == nil {
+		t.Fatal("Start succeeded on a port that's in use")
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+	hs := newServer(addr)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	for i := range 2 {
+		if err := hs.Start(context.Background()); err != nil {
+			t.Fatalf("start %d: %v", i+1, err)
+		}
+		resp, err := client.Get("https://" + addr + "/health/leadership")
+		if err != nil {
+			t.Fatalf("start %d: server not serving: %v", i+1, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("start %d: got status %d from a server that isn't leading, want 404", i+1, resp.StatusCode)
+		}
+		if err := hs.Stop(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

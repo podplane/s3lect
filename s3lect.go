@@ -43,22 +43,36 @@ type S3Elector struct {
 	shutdownDeadline  time.Time
 	currentLeaderID   string
 	currentLeaderAddr string
-	lastLeaderSeen    time.Time
-	lastElectionTime  time.Time
-	lastCheckTime     time.Time
-	consecutiveFails  int
+	// currentLeaderToken is the leader's token from the last storage read,
+	// which a peer health check must match
+	currentLeaderToken string
+	lastLeaderSeen     time.Time
+	lastElectionTime   time.Time
+	lastCheckTime      time.Time
+	consecutiveFails   int
 	// noClaimUntil stops us claiming leadership for a while after we resign,
 	// so other instances get the first chance to take over
 	noClaimUntil time.Time
 	// resignOwesHook says Resign stepped down and OnLoseLeadership hasn't
 	// run yet. Whoever clears it under e.mu runs the hook.
 	resignOwesHook bool
+	// onLose is the OnLoseLeadership hook from the config that made us
+	// leader, so cleanup matches the work OnAcquireLeadership started even
+	// if UpdateConfig replaces the hooks
+	onLose func(ctx context.Context) error
 	// token identifies this instance in the records it writes, so a record
 	// with our ServerID but another token isn't counted as ours
-	token      string
+	token string
+	// started stays true until shutdown has finished, so Start can't overlap
+	// it
 	started    bool
 	cancelLoop context.CancelFunc
-	loopDone   chan struct{}
+	// stopDone is set once shutdown begins, by Stop or by Start's ctx
+	// ending, and closed when it finishes
+	stopDone chan struct{}
+	// stopOwesHook says shutdown stepped down from leadership and still owes
+	// an OnLoseLeadership call
+	stopOwesHook bool
 	// electionCycleDone is closed and replaced after every election cycle,
 	// and when Stop finishes, to wake everyone waiting on one
 	electionCycleDone chan struct{}
@@ -111,17 +125,20 @@ func NewS3Elector(opts S3ElectorOptions) (*S3Elector, error) {
 		opts.Logger = slog.Default()
 	}
 
-	if err := opts.Config.Validate(); err != nil {
+	// Keep our own copy, so later changes to the caller's config can't
+	// bypass validation or the lock; UpdateConfig makes changes
+	cfg := *opts.Config
+	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("config validation failed: %w", err)
 	}
 
-	token, err := loadServerToken(opts.Config.ServerTokenPath)
+	token, err := loadServerToken(cfg.ServerTokenPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load server token: %w", err)
 	}
 
 	return &S3Elector{
-		config:            opts.Config,
+		config:            &cfg,
 		token:             token,
 		storage:           opts.Storage,
 		logger:            opts.Logger,
@@ -131,67 +148,86 @@ func NewS3Elector(opts S3ElectorOptions) (*S3Elector, error) {
 	}, nil
 }
 
-// Start begins the leader election process
+// Start begins the leader election process. It returns an error if the
+// elector is running or still stopping. Cancelling ctx shuts the elector
+// down as Stop does, stepping down once any running election check returns.
 func (e *S3Elector) Start(ctx context.Context) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	if e.started {
-		return fmt.Errorf("elector already started")
+		return fmt.Errorf("elector already started, or still stopping")
 	}
 
 	e.started = true
 	e.logger.Info("Starting leader election", "lockfilePath", e.config.LockfilePath, "serverID", e.config.ServerID, "serverAddr", e.config.ServerAddr)
 
-	// Start the election loop. Stop cancels its context, which also cancels
-	// any storage call or hook that's running at the time.
+	// Start the election loop. Shutdown cancels its context, which also
+	// cancels any storage call or hook that's running at the time.
 	ctx, e.cancelLoop = context.WithCancel(ctx)
-	loopDone := make(chan struct{})
-	e.loopDone = loopDone
 	go func() {
-		defer close(loopDone)
 		e.electionLoop(ctx)
+		e.shutdown()
 	}()
 
 	return nil
 }
 
-// Stop stops the leader election process
+// Stop stops the leader election process and waits for shutdown to finish.
+// Calls made while it's already stopping wait for the same shutdown.
 func (e *S3Elector) Stop() error {
 	e.mu.Lock()
 	if !e.started {
 		e.mu.Unlock()
 		return nil
 	}
+	done := e.beginShutdown()
+	e.mu.Unlock()
+	<-done
+	return nil
+}
 
-	e.logger.Info("Stopping leader election", "lockfilePath", e.config.LockfilePath)
-	e.started = false
-	// Stop counting as leader straight away, so callers stop doing leader-only
-	// work. Cancelling under the lock means a running cycle either set
-	// isLeader before this point, or will see the cancellation and won't.
-	wasLeader := e.isLeader || e.resignOwesHook
-	e.isLeader = false
-	e.resignOwesHook = false
-	e.cancelLoop()
-	loopDone := e.loopDone
+// beginShutdown steps down from leadership straight away, so callers stop
+// doing leader-only work, and cancels the election loop, unless shutdown has
+// already begun. Cancelling under the lock means a running cycle either set
+// isLeader before this point, or will see the cancellation and won't. It
+// returns a channel that's closed once shutdown finishes. The caller must
+// hold e.mu.
+func (e *S3Elector) beginShutdown() chan struct{} {
+	if e.stopDone == nil {
+		e.logger.Info("Stopping leader election", "lockfilePath", e.config.LockfilePath)
+		e.stopDone = make(chan struct{})
+		e.stopOwesHook = e.isLeader || e.resignOwesHook
+		e.isLeader = false
+		e.resignOwesHook = false
+		e.cancelLoop()
+	}
+	return e.stopDone
+}
+
+// shutdown runs once the election loop has exited, whether Stop or Start's
+// ctx ended it. Waiting for the loop means no cycle can claim our resigned
+// record again, or still be running OnAcquireLeadership when we call
+// OnLoseLeadership. We don't hold the lock while resigning, so IsLeader and
+// other readers aren't blocked.
+func (e *S3Elector) shutdown() {
+	e.mu.Lock()
+	e.beginShutdown()
+	owesHook := e.stopOwesHook
+	e.stopOwesHook = false
 	e.mu.Unlock()
 
-	// Wait for any cycle that's already running to finish. Otherwise it could
-	// see our resigned record as an inactive leader and claim it again, or
-	// still be running OnAcquireLeadership when we call OnLoseLeadership.
-	// The cancellation above should make this quick. We don't hold the lock
-	// while waiting or resigning, so IsLeader and other readers aren't blocked.
-	<-loopDone
+	e.resignLeadership(context.Background(), owesHook)
 
-	e.resignLeadership(context.Background(), wasLeader)
-
-	// Wake anyone waiting for leadership, so they see we've stopped
+	// Wake Stop callers, and anyone waiting for leadership, so they see
+	// we've stopped
 	e.mu.Lock()
+	e.started = false
+	close(e.stopDone)
+	e.stopDone = nil
 	close(e.electionCycleDone)
 	e.electionCycleDone = make(chan struct{})
 	e.mu.Unlock()
-
-	return nil
 }
 
 // Resign gives up leadership, if this instance holds it, and stays a
@@ -330,6 +366,7 @@ func (e *S3Elector) GetLeadershipStatus() *LeadershipStatus {
 		IsLeader:         e.holdsLease(),
 		LeaderID:         e.currentLeaderID,
 		LeaderAddr:       e.currentLeaderAddr,
+		LeaderToken:      e.currentLeaderToken,
 		LeaderLastSeen:   e.lastLeaderSeen,
 		LockfilePath:     e.config.LockfilePath,
 		ServerID:         e.config.ServerID,
@@ -413,18 +450,22 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 	isLeader := e.isLeader
 	leaseExpires := e.leaseExpires
 	cachedLeaderAddr := e.currentLeaderAddr
+	cachedLeaderToken := e.currentLeaderToken
 	e.mu.RUnlock()
 	lockKey := cfg.LockfilePath
 
 	// Give up on a leader's storage calls once its lease runs out, so a hung
 	// call can't keep us from stepping down. If the lease has already run
-	// out, the read below fails straight away and we step down.
-	storageCtx := ctx
+	// out, the read below fails straight away and we step down. Other
+	// instances give up after LeaderTimeout, so a hung call can't stop them
+	// taking over, and a claim acknowledged later than that couldn't lead
+	// anyway.
+	storageDeadline := time.Now().Add(cfg.LeaderTimeout)
 	if isLeader {
-		var cancel context.CancelFunc
-		storageCtx, cancel = context.WithDeadline(ctx, leaseExpires)
-		defer cancel()
+		storageDeadline = leaseExpires
 	}
+	storageCtx, cancel := context.WithDeadline(ctx, storageDeadline)
+	defer cancel()
 
 	e.logger.Debug("Performing election cycle", "lockKey", lockKey, "isLeader", isLeader, "stable", stable)
 
@@ -436,6 +477,11 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 	if stable && !isLeader && cfg.PeerMode && cachedLeaderAddr != "" {
 		// Try peer health check using cached leader address
 		peerRecord, peerErr := e.tryPeerHealthCheck(ctx, cfg, cachedLeaderAddr)
+		// The address may now belong to another instance, even a leader of
+		// another election, so only trust the leader we found in storage
+		if peerErr == nil && peerRecord.LeaderToken != cachedLeaderToken {
+			peerErr = fmt.Errorf("peer at %s isn't the leader in storage", cachedLeaderAddr)
+		}
 		if peerErr == nil {
 			// Peer check succeeded, use peer data (no S3 read needed!)
 			leaderRecord = peerRecord
@@ -454,7 +500,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 	if err != nil {
 		e.logger.Warn("Failed to read leader record", "error", err)
 		e.incrementFailureCount()
-		e.stepDownIfLeaseExpired(ctx, cfg)
+		e.stepDownIfLeaseExpired(ctx)
 		return false
 	}
 
@@ -466,6 +512,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		e.mu.Lock()
 		e.currentLeaderID = leaderRecord.LeaderID
 		e.currentLeaderAddr = leaderRecord.LeaderAddr
+		e.currentLeaderToken = leaderRecord.LeaderToken
 		e.lastLeaderSeen = leaderRecord.LastUpdated
 		e.mu.Unlock()
 
@@ -482,7 +529,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 			if err != nil {
 				e.logger.Error("Failed to update leader record", "error", err)
 				e.incrementFailureCount()
-				e.stepDownIfLeaseExpired(ctx, cfg)
+				e.stepDownIfLeaseExpired(ctx)
 				return false
 			}
 
@@ -513,7 +560,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 
 				// Another server already holds the record, so there's no
 				// shutdown deadline left to give the hook
-				e.runOnLoseLeadership(ctx, cfg, false)
+				e.runOnLoseLeadership(ctx, false)
 			}
 			// A failed peer check may mean the leader is going away, so read
 			// storage every FrequentInterval until a read finds it again.
@@ -560,22 +607,26 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		if wasLeader {
 			e.logger.Info("Lost leadership due to update failure")
 
-			e.runOnLoseLeadership(ctx, cfg, true)
+			e.runOnLoseLeadership(ctx, true)
 		}
 		return false
 	}
 
 	// Successfully became/remained leader
 	e.mu.Lock()
-	// As above, don't take leadership if Stop has started.
-	becameLeader := !e.isLeader && ctx.Err() == nil
+	e.setLease(cfg, written)
+	// As above, don't take leadership if Stop has started. If the write was
+	// acknowledged after our lease ran out, another instance may already
+	// have taken over, so don't start leading either.
+	becameLeader := !e.isLeader && ctx.Err() == nil && time.Now().Before(e.leaseExpires)
 	if becameLeader {
 		e.isLeader = true
 		e.lastElectionTime = now
+		e.onLose = cfg.OnLoseLeadership
 	}
-	e.setLease(cfg, written)
 	e.currentLeaderID = cfg.ServerID
 	e.currentLeaderAddr = cfg.ServerAddr
+	e.currentLeaderToken = e.token
 	e.lastLeaderSeen = now
 	e.consecutiveFails = 0
 	e.mu.Unlock()
@@ -589,17 +640,21 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 				e.logger.Error("OnAcquireLeadership hook failed, resigning leadership", "error", err)
 
 				// Resign leadership immediately, as Resign does. If Stop or
-				// Resign has already stepped down, they call
-				// OnLoseLeadership themselves.
+				// Resign has already stepped down, they run OnLoseLeadership
+				// and then resign the record themselves. Resigning it here
+				// first would let another instance take over before cleanup.
 				e.mu.Lock()
 				wasLeader := e.isLeader
 				e.isLeader = false
 				e.lastElectionTime = time.Time{}
 				e.noClaimUntil = time.Now().Add(resignPause(cfg))
 				e.mu.Unlock()
+				if !wasLeader {
+					return false
+				}
 
 				// Clean up and mark the record resigned so others can take over
-				e.resignLeadership(context.WithoutCancel(ctx), wasLeader)
+				e.resignLeadership(context.WithoutCancel(ctx), true)
 				return false
 			}
 		}
@@ -726,7 +781,7 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 
 	// Call OnLoseLeadership hook first
 	if wasLeader {
-		e.runOnLoseLeadership(ctx, cfg, true)
+		e.runOnLoseLeadership(ctx, true)
 	}
 
 	// The hook may have used up (or canceled) the caller's context, so give the
@@ -772,7 +827,7 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 // out without a renewal, and runs OnLoseLeadership. Another server may
 // already have taken over. If Stop has already stepped down, it calls the
 // hook itself.
-func (e *S3Elector) stepDownIfLeaseExpired(ctx context.Context, cfg *ElectorConfig) {
+func (e *S3Elector) stepDownIfLeaseExpired(ctx context.Context) {
 	e.mu.Lock()
 	expired := e.isLeader && !time.Now().Before(e.leaseExpires)
 	if expired {
@@ -784,23 +839,26 @@ func (e *S3Elector) stepDownIfLeaseExpired(ctx context.Context, cfg *ElectorConf
 	}
 
 	e.logger.Warn("Lost leadership: lease expired without a successful renewal")
-	e.runOnLoseLeadership(ctx, cfg, true)
+	e.runOnLoseLeadership(ctx, true)
 }
 
-// runOnLoseLeadership runs the OnLoseLeadership hook, if set, with a context
-// that Stop doesn't cancel, so the shutdown, such as flushing writes, can
-// finish. withDeadline adds LeaderShutdownDeadline to the context.
-func (e *S3Elector) runOnLoseLeadership(ctx context.Context, cfg *ElectorConfig, withDeadline bool) {
-	if cfg.OnLoseLeadership == nil {
+// runOnLoseLeadership runs the OnLoseLeadership hook from the config we
+// became leader with, if set, with a context that Stop doesn't cancel, so the
+// shutdown, such as flushing writes, can finish. withDeadline adds
+// LeaderShutdownDeadline to the context.
+func (e *S3Elector) runOnLoseLeadership(ctx context.Context, withDeadline bool) {
+	e.mu.RLock()
+	onLose := e.onLose
+	deadline := e.shutdownDeadline
+	e.mu.RUnlock()
+	if onLose == nil {
 		return
 	}
 	ctx = context.WithoutCancel(ctx)
 	if withDeadline {
-		e.mu.RLock()
-		ctx = context.WithValue(ctx, shutdownDeadlineKey{}, e.shutdownDeadline)
-		e.mu.RUnlock()
+		ctx = context.WithValue(ctx, shutdownDeadlineKey{}, deadline)
 	}
-	if err := cfg.OnLoseLeadership(ctx); err != nil {
+	if err := onLose(ctx); err != nil {
 		e.logger.Warn("OnLoseLeadership hook failed", "error", err)
 	}
 }
@@ -833,7 +891,8 @@ func (e *S3Elector) EnablePeerMode(caCert []byte) error {
 
 // UpdateConfig allows dynamic reconfiguration of the elector. New intervals
 // take effect straight away. LockfilePath and ServerID can't change once the
-// elector has started.
+// elector has started. Losing the current leadership still runs the
+// OnLoseLeadership hook we became leader with.
 func (e *S3Elector) UpdateConfig(newConfig ElectorConfig) error {
 	if err := newConfig.Validate(); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
