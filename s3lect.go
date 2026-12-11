@@ -46,10 +46,12 @@ type S3Elector struct {
 	// currentLeaderToken is the leader's token from the last storage read,
 	// which a peer health check must match
 	currentLeaderToken string
-	lastLeaderSeen     time.Time
-	lastElectionTime   time.Time
-	lastCheckTime      time.Time
-	consecutiveFails   int
+	// currentLeaderTerm is the leader's term from the last read or write
+	currentLeaderTerm uint64
+	lastLeaderSeen    time.Time
+	lastElectionTime  time.Time
+	lastCheckTime     time.Time
+	consecutiveFails  int
 	// noClaimUntil stops us claiming leadership for a while after we resign,
 	// so other instances get the first chance to take over
 	noClaimUntil time.Time
@@ -60,6 +62,12 @@ type S3Elector struct {
 	// leader, so cleanup matches the work OnAcquireLeadership started even
 	// if UpdateConfig replaces the hooks
 	onLose func(ctx context.Context) error
+	// term is the term we became leader with, for the hooks' contexts
+	term uint64
+	// skew is added to the wall-clock times we write to records and compare
+	// with them, to simulate clock skew in tests. Leases use the local
+	// monotonic clock, so skew doesn't affect them.
+	skew time.Duration
 	// token identifies this instance in the records it writes, so a record
 	// with our ServerID but another token isn't counted as ours
 	token string
@@ -89,7 +97,11 @@ type LeaderRecord struct {
 	LeaderAddr string `json:"leaderAddr,omitempty"`
 	// LeaderToken identifies the instance that wrote the record, in case
 	// two instances are given the same LeaderID by mistake
-	LeaderToken string               `json:"leaderToken,omitempty"`
+	LeaderToken string `json:"leaderToken,omitempty"`
+	// Term goes up by one each time an instance claims the record, and
+	// stays the same while it renews it, so writes from an older leader can
+	// be rejected (see LeaderTerm)
+	Term        uint64               `json:"term,omitempty"`
 	LastUpdated time.Time            `json:"lastUpdated"`
 	ResignedAt  *time.Time           `json:"resignedAt,omitempty"`
 	Metadata    LeaderRecordMetadata `json:"-"`
@@ -272,7 +284,19 @@ func (e *S3Elector) finishResign(ctx context.Context) {
 	owesHook := e.resignOwesHook
 	e.resignOwesHook = false
 	e.mu.Unlock()
-	e.resignLeadership(context.WithoutCancel(ctx), owesHook)
+	// If Stop took over the hook, it resigns the record once the hook has
+	// run. Resigning it here first would let another instance take over
+	// before cleanup.
+	if !owesHook {
+		return
+	}
+	e.resignLeadership(context.WithoutCancel(ctx), true)
+
+	// Count the pause from when the record was resigned, as a slow election
+	// cycle may have delayed this since Resign was called
+	e.mu.Lock()
+	e.noClaimUntil = time.Now().Add(resignPause(e.config))
+	e.mu.Unlock()
 }
 
 // IsLeader returns true if this instance is currently the leader
@@ -367,6 +391,7 @@ func (e *S3Elector) GetLeadershipStatus() *LeadershipStatus {
 		LeaderID:         e.currentLeaderID,
 		LeaderAddr:       e.currentLeaderAddr,
 		LeaderToken:      e.currentLeaderToken,
+		Term:             e.currentLeaderTerm,
 		LeaderLastSeen:   e.lastLeaderSeen,
 		LockfilePath:     e.config.LockfilePath,
 		ServerID:         e.config.ServerID,
@@ -446,6 +471,12 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 	}()
 
 	e.mu.RLock()
+	// Let the loop finish a pending Resign first. A cycle could hold up
+	// OnLoseLeadership past the time another instance may take over.
+	if e.resignOwesHook {
+		e.mu.RUnlock()
+		return false
+	}
 	cfg := e.config
 	isLeader := e.isLeader
 	leaseExpires := e.leaseExpires
@@ -504,7 +535,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		return false
 	}
 
-	now := time.Now()
+	now := time.Now().Add(e.skew)
 	var leaderActive, ownRecord bool
 
 	// Update cached leader information
@@ -513,6 +544,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		e.currentLeaderID = leaderRecord.LeaderID
 		e.currentLeaderAddr = leaderRecord.LeaderAddr
 		e.currentLeaderToken = leaderRecord.LeaderToken
+		e.currentLeaderTerm = leaderRecord.Term
 		e.lastLeaderSeen = leaderRecord.LastUpdated
 		e.mu.Unlock()
 
@@ -525,7 +557,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		// token, or after our lease ran out), claim it below so the acquire
 		// hook runs.
 		if isLeader && ownRecord && leaderActive {
-			written, err := e.updateLeaderRecord(storageCtx, cfg, leaderRecord.Metadata.ETag)
+			written, err := e.updateLeaderRecord(storageCtx, cfg, leaderRecord.Metadata.ETag, leaderRecord.Term)
 			if err != nil {
 				e.logger.Error("Failed to update leader record", "error", err)
 				e.incrementFailureCount()
@@ -585,14 +617,20 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 
 	// Don't claim leadership again straight after resigning
 	e.mu.RLock()
-	paused := !isLeader && now.Before(e.noClaimUntil)
+	paused := !isLeader && time.Now().Before(e.noClaimUntil)
 	e.mu.RUnlock()
 	if paused {
 		return false
 	}
 
 	// Step 3: No active leader, attempt to become leader
-	written, err := e.attemptLeadership(storageCtx, cfg, leaderRecord)
+	// Each claim starts a new term. If two instances race to claim the same
+	// record, the conditional write lets only one of them have it.
+	term := uint64(1)
+	if leaderRecord != nil {
+		term = leaderRecord.Term + 1
+	}
+	written, err := e.attemptLeadership(storageCtx, cfg, leaderRecord, term)
 	if err != nil {
 		e.logger.Warn("Failed to acquire leadership", "error", err)
 		e.incrementFailureCount()
@@ -615,18 +653,21 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 	// Successfully became/remained leader
 	e.mu.Lock()
 	e.setLease(cfg, written)
-	// As above, don't take leadership if Stop has started. If the write was
-	// acknowledged after our lease ran out, another instance may already
-	// have taken over, so don't start leading either.
-	becameLeader := !e.isLeader && ctx.Err() == nil && time.Now().Before(e.leaseExpires)
+	// As above, don't take leadership if Stop has started, or if Resign
+	// was called during this cycle and hasn't run OnLoseLeadership yet. If
+	// the write was acknowledged after our lease ran out, another instance
+	// may already have taken over, so don't start leading either.
+	becameLeader := !e.isLeader && !e.resignOwesHook && ctx.Err() == nil && time.Now().Before(e.leaseExpires)
 	if becameLeader {
 		e.isLeader = true
 		e.lastElectionTime = now
 		e.onLose = cfg.OnLoseLeadership
+		e.term = term
 	}
 	e.currentLeaderID = cfg.ServerID
 	e.currentLeaderAddr = cfg.ServerAddr
 	e.currentLeaderToken = e.token
+	e.currentLeaderTerm = term
 	e.lastLeaderSeen = now
 	e.consecutiveFails = 0
 	e.mu.Unlock()
@@ -636,7 +677,7 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 
 		// Call OnAcquireLeadership hook
 		if cfg.OnAcquireLeadership != nil {
-			if err := cfg.OnAcquireLeadership(ctx); err != nil {
+			if err := cfg.OnAcquireLeadership(context.WithValue(ctx, leaderTermKey{}, term)); err != nil {
 				e.logger.Error("OnAcquireLeadership hook failed, resigning leadership", "error", err)
 
 				// Resign leadership immediately, as Resign does. If Stop or
@@ -683,13 +724,16 @@ func (e *S3Elector) readLeaderRecord(ctx context.Context, key string) (*LeaderRe
 }
 
 // updateLeaderRecord updates the leader record in storage using conditional
-// write. It returns the LastUpdated time it wrote.
-func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, etag string) (time.Time, error) {
+// write, with the given term. It returns when the write started, which
+// leases are timed from.
+func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, etag string, term uint64) (time.Time, error) {
+	started := time.Now()
 	record := &LeaderRecord{
 		LeaderID:    cfg.ServerID,
 		LeaderAddr:  cfg.ServerAddr,
 		LeaderToken: e.token,
-		LastUpdated: time.Now(),
+		Term:        term,
+		LastUpdated: started.Add(e.skew),
 	}
 
 	data, err := json.Marshal(record)
@@ -700,7 +744,7 @@ func (e *S3Elector) updateLeaderRecord(ctx context.Context, cfg *ElectorConfig, 
 	if err := e.storage.PutIfMatch(ctx, cfg.LockfilePath, data, etag); err != nil {
 		return time.Time{}, err
 	}
-	return record.LastUpdated, nil
+	return started, nil
 }
 
 // setLease records when our lease runs out after a successful write at
@@ -724,8 +768,22 @@ func LeaderShutdownDeadline(ctx context.Context) (deadline time.Time, ok bool) {
 	return deadline, ok
 }
 
-// attemptLeadership attempts to acquire leadership through conditional writes
-func (e *S3Elector) attemptLeadership(ctx context.Context, cfg *ElectorConfig, currentRecord *LeaderRecord) (time.Time, error) {
+// leaderTermKey is the context key for LeaderTerm.
+type leaderTermKey struct{}
+
+// LeaderTerm returns the term this instance led in, from the context of an
+// OnAcquireLeadership or OnLoseLeadership hook. Terms only go up, so leader-
+// only work can pass the term with each write, and the resource it writes to
+// can reject writes with a lower term than it has already seen. That stops a
+// leader that was paused, and replaced, from overwriting its successor.
+func LeaderTerm(ctx context.Context) (term uint64, ok bool) {
+	term, ok = ctx.Value(leaderTermKey{}).(uint64)
+	return term, ok
+}
+
+// attemptLeadership attempts to acquire leadership with the given term,
+// through conditional writes
+func (e *S3Elector) attemptLeadership(ctx context.Context, cfg *ElectorConfig, currentRecord *LeaderRecord, term uint64) (time.Time, error) {
 	// Get the ETag from current record if it exists, empty string if not
 	etag := ""
 	if currentRecord != nil {
@@ -733,7 +791,7 @@ func (e *S3Elector) attemptLeadership(ctx context.Context, cfg *ElectorConfig, c
 	}
 
 	// Create new leader record with conditional write
-	return e.updateLeaderRecord(ctx, cfg, etag)
+	return e.updateLeaderRecord(ctx, cfg, etag, term)
 }
 
 // isOwn reports whether this instance wrote record. Records from another
@@ -809,7 +867,7 @@ func (e *S3Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	// Mark as resigned. Versions before v1.1.0 don't know about ResignedAt,
 	// so they wait for LeaderTimeout instead, as if this leader had stopped
 	// responding.
-	resignedAt := time.Now()
+	resignedAt := time.Now().Add(e.skew)
 	record.ResignedAt = &resignedAt
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -850,11 +908,12 @@ func (e *S3Elector) runOnLoseLeadership(ctx context.Context, withDeadline bool) 
 	e.mu.RLock()
 	onLose := e.onLose
 	deadline := e.shutdownDeadline
+	term := e.term
 	e.mu.RUnlock()
 	if onLose == nil {
 		return
 	}
-	ctx = context.WithoutCancel(ctx)
+	ctx = context.WithValue(context.WithoutCancel(ctx), leaderTermKey{}, term)
 	if withDeadline {
 		ctx = context.WithValue(ctx, shutdownDeadlineKey{}, deadline)
 	}

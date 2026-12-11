@@ -2,22 +2,13 @@
 // Copyright The Podplane Authors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package s3lect provides peer health server functionality for leader election.
-//
-// The health server can be used in two ways:
-//
-//  1. As a standalone HTTPS server:
-//     server := s3lect.NewHealthServer(s3lect.HealthServerConfig{...})
-//     server.Start(ctx)
-//
-//  2. As an HTTP handler embedded in existing servers:
-//     mux.HandleFunc(elector.GetConfig().PeerHealthPath, s3lect.NewLeadershipHandler(elector, logger))
 package s3lect
 
 import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -121,7 +112,7 @@ func (hs *HealthServer) Start(ctx context.Context) error {
 	hs.logger.Info("Starting leader health server", "addr", listener.Addr())
 
 	go func() {
-		if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
+		if err := server.ServeTLS(listener, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			hs.logger.Error("Health server error", "error", err)
 		}
 	}()
@@ -185,6 +176,7 @@ func NewLeadershipHandler(elector Elector, logger *slog.Logger) http.HandlerFunc
 			LeaderID:    status.LeaderID,
 			LeaderAddr:  status.LeaderAddr,
 			LeaderToken: status.LeaderToken,
+			Term:        status.Term,
 			LastUpdated: time.Now(),
 		}
 

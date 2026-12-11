@@ -84,6 +84,7 @@ type LeadershipStatus struct {
 	LeaderID         string    `json:"leaderID"`
 	LeaderAddr       string    `json:"leaderAddr"`
 	LeaderToken      string    `json:"leaderToken,omitempty"`
+	Term             uint64    `json:"term,omitempty"`
 	LeaderLastSeen   time.Time `json:"leaderLastSeen"`
 	LastElectionTime time.Time `json:"lastElectionTime"`
 	ConsecutiveFails int       `json:"consecutiveFails"`
@@ -159,7 +160,8 @@ type ElectorConfig struct {
 	// once it returns. ctx lasts until Stop, so it can be the parent of
 	// leader-only work, which OnLoseLeadership should then stop. The hook
 	// should return promptly once ctx is cancelled, because Stop cancels it
-	// and waits for it to return.
+	// and waits for it to return. LeaderTerm(ctx) returns the term to fence
+	// leader-only writes with, in both hooks.
 	OnAcquireLeadership func(ctx context.Context) error
 
 	// OnLoseLeadership is called after losing leadership, to shut down

@@ -16,6 +16,21 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
 - **Configurable timeouts**: Tunable leader detection and failover timing
 - **Simple retry logic**: Built-in resilience to transient failures such as networking errors
 
+## Guarantees and Assumptions
+
+Only one instance can ever win the lockfile for a given term. Every claim is a conditional write, so if two instances race, one succeeds and the other fails, whatever their clocks say.
+
+Leader-only work (from the start of `OnAcquireLeadership` to the end of `OnLoseLeadership`) won't overlap between instances as long as:
+
+- clocks are within 2 seconds of each other (see [Clock Synchronization](#clock-synchronization))
+- every instance uses the same `FrequentInterval`, `LeaderTimeout` and `LeaderShutdownGrace` settings
+- `OnLoseLeadership` finishes within `LeaderShutdownGrace`
+- your storage applies `PutIfMatch` conditions atomically, and returns promptly when `ctx` is cancelled
+
+A process can still pause after checking `IsLeader()` and write once another instance has taken over. If that would cause damage, include the leadership term in your writes and reject older ones, which works even if clocks drift (see [Fencing Leader-Only Work](#fencing-leader-only-work)).
+
+`TestSimulatedElection` exercises all of this with several instances, slow and failing storage, clock skew, and random stops and resignations.
+
 ## Leader Election Algorithm
 
 ### Core Algorithm
@@ -66,6 +81,7 @@ The object storage file format is a JSON document with the following fields:
 - `leaderID`: Unique identifier for the current leader instance
 - `leaderAddr`: Network address of the current leader (for peer communication)
 - `leaderToken`: Token identifying the instance that wrote the record, so a record counts as an instance's own only if both `leaderID` and `leaderToken` match
+- `term`: Leadership term, which goes up by one each time an instance claims the lockfile and stays the same while it renews it (see [Fencing Leader-Only Work](#fencing-leader-only-work))
 - `lastUpdated`: Timestamp of the last update to the leader record
 
 e.g.
@@ -75,6 +91,7 @@ e.g.
   "leaderID": "server-001",
   "leaderAddr": "10.0.1.42:8443",
   "leaderToken": "9f86d081884c7d659a2feaa0c55ad015",
+  "term": 42,
   "lastUpdated": "2024-10-27T10:30:45Z"
 }
 ```
@@ -145,9 +162,25 @@ Pass the storage implementation as `Storage` in `S3ElectorOptions` (required).
 ### Leadership Callbacks
 
 - **OnAcquireLeadership** runs after becoming leader. Returning an error is the same as calling `Resign()`, including running `OnLoseLeadership`, so don't clean up separately. The lockfile isn't renewed while it runs, so it must return well within `LeaderTimeout`; otherwise leadership is lost once it returns. Its `ctx` lasts until `Stop()`, so it can be the parent of leader-only work.
-- **OnLoseLeadership** runs after losing leadership, always after `OnAcquireLeadership` has returned. It should shut down leader-only work. Its `ctx` is never cancelled, so the shutdown, such as flushing writes, can finish, even during `Stop()`. When renewals fail, it has `LeaderShutdownGrace` before another instance can take over. `s3lect.LeaderShutdownDeadline(ctx)` returns that time, so the hook can decide what to do with work that won't finish by then, such as abandoning a flush. The same applies during `Stop()`: the record isn't renewed while the hook runs, so another instance may take over after that deadline. s3lect never stops a hook that overruns, so a shutdown that may outlast it needs its own fencing, such as conditional writes.
+- **OnLoseLeadership** runs after losing leadership, always after `OnAcquireLeadership` has returned. It should shut down leader-only work. Its `ctx` is never cancelled, so the shutdown, such as flushing writes, can finish, even during `Stop()`. When renewals fail, it has `LeaderShutdownGrace` before another instance can take over. `s3lect.LeaderShutdownDeadline(ctx)` returns that time, so the hook can decide what to do with work that won't finish by then, such as abandoning a flush. The same applies during `Stop()`: the record isn't renewed while the hook runs, so another instance may take over after that deadline. s3lect never stops a hook that overruns, so a shutdown that may outlast it needs its own fencing (see [Fencing Leader-Only Work](#fencing-leader-only-work)).
 
 `OnAcquireLeadership` should return promptly when its `ctx` is cancelled, as `Stop()` waits for it. Callbacks can call `Resign()`, but not `Stop()`, which would hang; use `go elector.Stop()` instead.
+
+### Fencing Leader-Only Work
+
+A leader can check `IsLeader()`, then pause, for example in a long garbage collection or while its VM is migrated, and write after another instance has taken over. No check inside s3lect can rule this out, so if a stale write would do damage, the resource being written to must reject it.
+
+`s3lect.LeaderTerm(ctx)` returns the term this instance leads in, from the context of `OnAcquireLeadership` or `OnLoseLeadership`. Every claim of the lockfile gets a higher term than the last, and conditional writes ensure only one instance ever holds each term. Pass the term with each leader-only write, and have the resource reject writes with a lower term than the highest it has seen, for example with `UPDATE ... WHERE fence_term <= $term`, or a conditional write that checks the term stored alongside the data.
+
+```go
+OnAcquireLeadership: func(ctx context.Context) error {
+    term, _ := s3lect.LeaderTerm(ctx)
+    go runLeaderWork(ctx, term) // send term with every write
+    return nil
+},
+```
+
+Terms live in the lockfile, so deleting it starts the count again from 1. Never delete the lockfile of a running election.
 
 ### Clock Synchronization
 
@@ -157,7 +190,7 @@ When a leader can't renew its record, it stops leading and runs `OnLoseLeadershi
 
 If a follower's clock is ahead of the leader's, it takes over early by that amount. Once skew and shutdown time together exceed the gap (8 seconds with the defaults), the old and new leaders can overlap. A follower whose clock is behind just takes over a little later.
 
-Clock skew can't break the lockfile itself. Clocks only decide when a follower tries to take over; conditional writes decide whether it succeeds, so only one instance ever holds the lockfile, and an old leader's next renewal fails once someone else has written it. What skew can cause is overlapping leader-only work. If that work must never overlap, however far clocks drift, guard it with conditional writes of its own, so a leader that's been replaced can't overwrite the new one's data.
+Clock skew can't break the lockfile itself. Clocks only decide when a follower tries to take over; conditional writes decide whether it succeeds, so only one instance ever holds the lockfile, and an old leader's next renewal fails once someone else has written it. What skew can cause is overlapping leader-only work. If that work must never overlap, however far clocks drift, fence it (see [Fencing Leader-Only Work](#fencing-leader-only-work)), so a leader that's been replaced can't overwrite the new one's data.
 
 S3lect assumes that, with clock synchronization running, instances' clocks are at worst **2 seconds** apart. Chrony or NTP normally keeps them within milliseconds (see [chrony accuracy examples](https://chrony-project.org/examples.html)), with a few known exceptions:
 
