@@ -38,6 +38,8 @@ S3lect is a subproject of [Podplane](https://podplane.dev), the Open Source Kube
 
 5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, runs `OnLoseLeadership` to completion, then resigns so another instance can take over without waiting for the timeout.
 
+6. **Resigning**: `Resign()` gives up leadership but keeps the instance in the election, for example when it can't do the leader's work. It steps down straight away, runs `OnLoseLeadership`, and marks the lockfile resigned so another instance takes over at its next check. The instance won't claim leadership again until every follower has had a chance to: at least `LeaderTimeout`, and one follower check interval (`FrequentInterval` in peer mode, `InfrequentInterval` otherwise) plus `FrequentInterval`. That's 15 seconds with the defaults in peer mode, and 35 seconds without it.
+
 ### Polling Modes
 
 Followers check on the leader in one of the two modes below. The leader itself always renews its record every `FrequentInterval` (default: 5 seconds), which must be less than `LeaderTimeout`. A leader that resigns marks its record as such, so the next check takes over straight away.
@@ -138,10 +140,10 @@ Pass the storage implementation as `Storage` in `S3ElectorOptions` (required).
 
 ### Leadership Callbacks
 
-- **OnAcquireLeadership** runs after becoming leader. If it returns an error, the instance resigns.
+- **OnAcquireLeadership** runs after becoming leader. Returning an error is the same as calling `Resign()`, including running `OnLoseLeadership`, so don't clean up separately. The lockfile isn't renewed while it runs, so it must return well within `LeaderTimeout`; otherwise leadership is lost once it returns. Its `ctx` lasts until `Stop()`, so it can be the parent of leader-only work.
 - **OnLoseLeadership** runs after losing leadership, always after `OnAcquireLeadership` has returned. It should shut down leader-only work. Its `ctx` is never cancelled, so the shutdown, such as flushing writes, can finish, even during `Stop()`. When renewals fail, it has `LeaderShutdownGrace` before another instance can take over. `s3lect.LeaderShutdownDeadline(ctx)` returns that time, so the hook can decide what to do with work that won't finish by then, such as abandoning a flush. The same applies during `Stop()`: the record isn't renewed while the hook runs, so another instance may take over after that deadline. s3lect never stops a hook that overruns, so a shutdown that may outlast it needs its own fencing, such as conditional writes.
 
-`OnAcquireLeadership` should return promptly when its `ctx` is cancelled, as `Stop()` waits for it. Don't call `Stop()` from a callback, as it will hang; use `go elector.Stop()` instead.
+`OnAcquireLeadership` should return promptly when its `ctx` is cancelled, as `Stop()` waits for it. Callbacks can call `Resign()`, but not `Stop()`, which would hang; use `go elector.Stop()` instead.
 
 ### Clock Synchronization
 

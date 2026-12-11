@@ -47,6 +47,12 @@ type S3Elector struct {
 	lastElectionTime  time.Time
 	lastCheckTime     time.Time
 	consecutiveFails  int
+	// noClaimUntil stops us claiming leadership for a while after we resign,
+	// so other instances get the first chance to take over
+	noClaimUntil time.Time
+	// resignOwesHook says Resign stepped down and OnLoseLeadership hasn't
+	// run yet. Whoever clears it under e.mu runs the hook.
+	resignOwesHook bool
 	// token identifies this instance in the records it writes, so a record
 	// with our ServerID but another token isn't counted as ours
 	token      string
@@ -59,6 +65,8 @@ type S3Elector struct {
 	// configChanged wakes the election loop so it reschedules with the
 	// intervals from UpdateConfig.
 	configChanged chan struct{}
+	// resignRequested wakes the election loop to finish a Resign
+	resignRequested chan struct{}
 }
 
 // LeaderRecord represents the leader information stored in S3
@@ -119,6 +127,7 @@ func NewS3Elector(opts S3ElectorOptions) (*S3Elector, error) {
 		logger:            opts.Logger,
 		electionCycleDone: make(chan struct{}),
 		configChanged:     make(chan struct{}, 1),
+		resignRequested:   make(chan struct{}, 1),
 	}, nil
 }
 
@@ -160,8 +169,9 @@ func (e *S3Elector) Stop() error {
 	// Stop counting as leader straight away, so callers stop doing leader-only
 	// work. Cancelling under the lock means a running cycle either set
 	// isLeader before this point, or will see the cancellation and won't.
-	wasLeader := e.isLeader
+	wasLeader := e.isLeader || e.resignOwesHook
 	e.isLeader = false
+	e.resignOwesHook = false
 	e.cancelLoop()
 	loopDone := e.loopDone
 	e.mu.Unlock()
@@ -182,6 +192,51 @@ func (e *S3Elector) Stop() error {
 	e.mu.Unlock()
 
 	return nil
+}
+
+// Resign gives up leadership, if this instance holds it, and stays a
+// candidate. IsLeader returns false straight away. The election loop then
+// runs OnLoseLeadership and marks the record resigned, so another instance
+// can take over without waiting for the timeout. This instance won't claim
+// leadership again until every follower has had a chance to: at least
+// LeaderTimeout, and one follower check interval plus FrequentInterval.
+// Resign doesn't wait for any of this, so it's safe to call from a hook.
+func (e *S3Elector) Resign() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.isLeader {
+		return
+	}
+	e.logger.Info("Resigning leadership", "lockfilePath", e.config.LockfilePath)
+	e.isLeader = false
+	e.resignOwesHook = true
+	e.noClaimUntil = time.Now().Add(resignPause(e.config))
+	select {
+	case e.resignRequested <- struct{}{}:
+	default:
+	}
+}
+
+// resignPause is how long an instance that resigned waits before claiming
+// leadership again: long enough for every follower to check the lockfile at
+// least once (every FrequentInterval in peer mode, InfrequentInterval
+// otherwise) and claim it, and at least LeaderTimeout.
+func resignPause(cfg *ElectorConfig) time.Duration {
+	check := cfg.InfrequentInterval
+	if cfg.PeerMode {
+		check = cfg.FrequentInterval
+	}
+	return max(cfg.LeaderTimeout, check+cfg.FrequentInterval)
+}
+
+// finishResign runs OnLoseLeadership, if Resign still owes it, and marks our
+// record resigned. It runs in the election loop, between cycles.
+func (e *S3Elector) finishResign(ctx context.Context) {
+	e.mu.Lock()
+	owesHook := e.resignOwesHook
+	e.resignOwesHook = false
+	e.mu.Unlock()
+	e.resignLeadership(context.WithoutCancel(ctx), owesHook)
 }
 
 // IsLeader returns true if this instance is currently the leader
@@ -298,6 +353,8 @@ func (e *S3Elector) electionLoop(ctx context.Context) {
 			return
 		case <-e.configChanged:
 			// Reschedule below with the new intervals
+		case <-e.resignRequested:
+			e.finishResign(ctx)
 		case <-timer.C:
 			lastCycle = time.Now()
 			stable = e.performElectionCycle(ctx, stable)
@@ -479,6 +536,14 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		}
 	}
 
+	// Don't claim leadership again straight after resigning
+	e.mu.RLock()
+	paused := !isLeader && now.Before(e.noClaimUntil)
+	e.mu.RUnlock()
+	if paused {
+		return false
+	}
+
 	// Step 3: No active leader, attempt to become leader
 	written, err := e.attemptLeadership(storageCtx, cfg, leaderRecord)
 	if err != nil {
@@ -523,12 +588,14 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 			if err := cfg.OnAcquireLeadership(ctx); err != nil {
 				e.logger.Error("OnAcquireLeadership hook failed, resigning leadership", "error", err)
 
-				// Resign leadership immediately. If Stop has already stepped
-				// down, it calls OnLoseLeadership itself.
+				// Resign leadership immediately, as Resign does. If Stop or
+				// Resign has already stepped down, they call
+				// OnLoseLeadership themselves.
 				e.mu.Lock()
 				wasLeader := e.isLeader
 				e.isLeader = false
 				e.lastElectionTime = time.Time{}
+				e.noClaimUntil = time.Now().Add(resignPause(cfg))
 				e.mu.Unlock()
 
 				// Clean up and mark the record resigned so others can take over

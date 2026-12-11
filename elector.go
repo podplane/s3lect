@@ -25,6 +25,17 @@ type Elector interface {
 	// wait for itself forever; use `go elector.Stop()` instead.
 	Stop() error
 
+	// Resign gives up leadership, if this instance holds it, and stays a
+	// candidate. IsLeader returns false straight away. The election loop
+	// then runs OnLoseLeadership and marks the record resigned, so another
+	// instance can take over without waiting for the timeout. This instance
+	// won't claim leadership again until every follower has had a chance to:
+	// at least LeaderTimeout, and one follower check interval
+	// (FrequentInterval in PeerMode, InfrequentInterval otherwise) plus
+	// FrequentInterval. Resign doesn't wait for any of this, so it's safe to
+	// call from a hook.
+	Resign()
+
 	// IsLeader returns true if this instance is currently the leader. It
 	// returns false once LeaderTimeout has passed since the last successful
 	// renewal, even if the election loop hasn't noticed yet.
@@ -132,10 +143,16 @@ type ElectorConfig struct {
 	PeerCACert []byte
 
 	// OnAcquireLeadership is called after successfully claiming leadership in S3.
-	// If this hook returns an error, leadership will be automatically resigned.
 	// This is useful for critical operations like attaching network interfaces.
-	// It should return promptly once ctx is cancelled, because Stop cancels
-	// it and waits for it to return.
+	// Returning an error is the same as calling Resign: OnLoseLeadership
+	// runs, the record is marked resigned, and this instance waits before
+	// claiming leadership again. The record isn't
+	// renewed while the hook runs, so it must return well within
+	// LeaderTimeout; if it doesn't, the lease runs out and leadership is lost
+	// once it returns. ctx lasts until Stop, so it can be the parent of
+	// leader-only work, which OnLoseLeadership should then stop. The hook
+	// should return promptly once ctx is cancelled, because Stop cancels it
+	// and waits for it to return.
 	OnAcquireLeadership func(ctx context.Context) error
 
 	// OnLoseLeadership is called after losing leadership, to shut down

@@ -1682,3 +1682,146 @@ func TestLeaderShutdownDeadline(t *testing.T) {
 		}
 	})
 }
+
+// TestResign checks that Resign gives up leadership straight away, runs
+// OnLoseLeadership exactly once, marks the record resigned, and stops this
+// instance claiming leadership again until every follower has had a chance
+// to. Returning an error from OnAcquireLeadership must pause the same way.
+func TestResign(t *testing.T) {
+	// Without peer mode, followers check every InfrequentInterval, so the
+	// pause is InfrequentInterval + FrequentInterval, 420ms, which is longer
+	// than LeaderTimeout
+	const leaderTimeout, infrequent = 300 * time.Millisecond, 400 * time.Millisecond
+	run := func(t *testing.T, onAcquire func(e *S3Elector, call int) error) (*S3Elector, *countingStorage, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var acquired, lost atomic.Int32
+		var elector *S3Elector
+		elector, store := newCountingElector(t, nil, ElectorConfig{
+			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: infrequent, LeaderTimeout: leaderTimeout,
+			OnAcquireLeadership: func(context.Context) error {
+				return onAcquire(elector, int(acquired.Add(1)))
+			},
+			OnLoseLeadership: func(context.Context) error { lost.Add(1); return nil },
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		t.Cleanup(cancel)
+		if err := elector.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = elector.Stop() })
+		return elector, store, &acquired, &lost
+	}
+	waitFor := func(t *testing.T, what string, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	recordResigned := func(t *testing.T, store *countingStorage) bool {
+		t.Helper()
+		data, _, err := store.Storage.Get(context.Background(), "leader.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record LeaderRecord
+		if err := json.Unmarshal(data, &record); err != nil {
+			t.Fatal(err)
+		}
+		return record.resigned()
+	}
+	// checkPaused checks that the instance stays out past LeaderTimeout,
+	// then takes leadership back once nobody else has
+	checkPaused := func(t *testing.T, elector *S3Elector, acquired *atomic.Int32, resignedAt time.Time) {
+		t.Helper()
+		for time.Since(resignedAt) < leaderTimeout+50*time.Millisecond {
+			if acquired.Load() != 1 {
+				t.Fatal("claimed leadership again while paused after resigning")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		waitFor(t, "leadership to be taken back after the pause", func() bool { return acquired.Load() == 2 && elector.IsLeader() })
+	}
+
+	t.Run("called by the application", func(t *testing.T) {
+		elector, store, acquired, lost := run(t, func(*S3Elector, int) error { return nil })
+		waitFor(t, "leadership", elector.IsLeader)
+		resignedAt := time.Now()
+		elector.Resign()
+		if elector.IsLeader() {
+			t.Fatal("still leader straight after Resign")
+		}
+		waitFor(t, "the record to be resigned", func() bool { return recordResigned(t, store) })
+		if lost.Load() != 1 {
+			t.Fatalf("OnLoseLeadership ran %d times, want 1", lost.Load())
+		}
+		checkPaused(t, elector, acquired, resignedAt)
+	})
+
+	t.Run("called from OnAcquireLeadership", func(t *testing.T) {
+		var resignedAt atomic.Int64
+		elector, store, _, lost := run(t, func(e *S3Elector, call int) error {
+			if call == 1 {
+				resignedAt.Store(time.Now().UnixNano())
+				e.Resign()
+			}
+			return nil
+		})
+		waitFor(t, "the record to be resigned", func() bool { return resignedAt.Load() != 0 && recordResigned(t, store) })
+		if elector.IsLeader() || lost.Load() != 1 {
+			t.Fatalf("got IsLeader %v and %d OnLoseLeadership calls, want false and 1", elector.IsLeader(), lost.Load())
+		}
+	})
+
+	t.Run("OnAcquireLeadership fails", func(t *testing.T) {
+		var failedAt atomic.Int64
+		elector, _, acquired, lost := run(t, func(_ *S3Elector, call int) error {
+			if call == 1 {
+				failedAt.Store(time.Now().UnixNano())
+				return errors.New("bootstrap failed")
+			}
+			return nil
+		})
+		waitFor(t, "OnAcquireLeadership to fail", func() bool { return lost.Load() == 1 })
+		checkPaused(t, elector, acquired, time.Unix(0, failedAt.Load()))
+	})
+
+	t.Run("pause covers a follower check", func(t *testing.T) {
+		cfg := ElectorConfig{FrequentInterval: 5 * time.Second, InfrequentInterval: 30 * time.Second, LeaderTimeout: 15 * time.Second}
+		if got := resignPause(&cfg); got != 35*time.Second {
+			t.Errorf("pause without peer mode = %s, want 35s", got)
+		}
+		cfg.PeerMode = true
+		if got := resignPause(&cfg); got != 15*time.Second {
+			t.Errorf("pause in peer mode = %s, want LeaderTimeout, 15s", got)
+		}
+	})
+
+	t.Run("Stop before the loop finishes resigning", func(t *testing.T) {
+		stopped := make(chan struct{})
+		elector, _, _, lost := run(t, func(e *S3Elector, call int) error {
+			if call == 1 {
+				e.Resign()
+				go func() { _ = e.Stop(); close(stopped) }()
+				// Make sure the loop exits without finishing the resign, so
+				// Stop has to run the hook Resign owes
+				for {
+					e.mu.RLock()
+					started := e.started
+					e.mu.RUnlock()
+					if !started {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				<-e.resignRequested
+			}
+			return nil
+		})
+		<-stopped
+		if elector.IsLeader() || lost.Load() != 1 {
+			t.Fatalf("got IsLeader %v and %d OnLoseLeadership calls, want false and 1", elector.IsLeader(), lost.Load())
+		}
+	})
+}
