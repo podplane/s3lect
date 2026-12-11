@@ -30,7 +30,9 @@ type Elector interface {
 	// renewal, even if the election loop hasn't stepped down yet.
 	IsLeader() bool
 
-	// WaitForLeadership blocks until this instance becomes leader
+	// WaitForLeadership blocks until this instance becomes leader. It
+	// returns ctx's error if ctx is done first, or ErrStopped if Stop is
+	// called while it waits.
 	WaitForLeadership(ctx context.Context) error
 
 	// WaitForNextElection blocks until an election cycle completes after the given timestamp

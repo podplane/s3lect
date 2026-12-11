@@ -23,6 +23,10 @@ import (
 	"time"
 )
 
+// ErrStopped is returned by WaitForLeadership when Stop is called while it
+// waits.
+var ErrStopped = errors.New("elector stopped")
+
 // S3Elector implements leader election using S3 as the coordination mechanism
 type S3Elector struct {
 	config  *ElectorConfig
@@ -43,11 +47,12 @@ type S3Elector struct {
 	consecutiveFails  int
 	// token identifies this instance in the records it writes, so a record
 	// with our ServerID but another token isn't counted as ours
-	token             string
-	started           bool
-	cancelLoop        context.CancelFunc
-	loopDone          chan struct{}
-	leadershipChan    chan bool
+	token      string
+	started    bool
+	cancelLoop context.CancelFunc
+	loopDone   chan struct{}
+	// electionCycleDone is closed and replaced after every election cycle,
+	// and when Stop finishes, to wake everyone waiting on one
 	electionCycleDone chan struct{}
 	// configChanged wakes the election loop so it reschedules with the
 	// intervals from UpdateConfig.
@@ -110,7 +115,6 @@ func NewS3Elector(opts S3ElectorOptions) (*S3Elector, error) {
 		token:             token,
 		storage:           opts.Storage,
 		logger:            opts.Logger,
-		leadershipChan:    make(chan bool, 1),
 		electionCycleDone: make(chan struct{}),
 		configChanged:     make(chan struct{}, 1),
 	}, nil
@@ -160,10 +164,6 @@ func (e *S3Elector) Stop() error {
 	loopDone := e.loopDone
 	e.mu.Unlock()
 
-	if wasLeader {
-		e.notifyLeadershipChange(false)
-	}
-
 	// Wait for any cycle that's already running to finish. Otherwise it could
 	// see our resigned record as an inactive leader and claim it again, or
 	// still be running OnAcquireLeadership when we call OnLoseLeadership.
@@ -174,6 +174,12 @@ func (e *S3Elector) Stop() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	e.resignLeadership(ctx, wasLeader)
+
+	// Wake anyone waiting for leadership, so they see we've stopped
+	e.mu.Lock()
+	close(e.electionCycleDone)
+	e.electionCycleDone = make(chan struct{})
+	e.mu.Unlock()
 
 	return nil
 }
@@ -191,20 +197,32 @@ func (e *S3Elector) holdsLease() bool {
 	return e.isLeader && time.Now().Before(e.leaseExpires)
 }
 
-// WaitForLeadership blocks until this instance becomes leader
+// WaitForLeadership blocks until this instance becomes leader. It returns
+// ctx's error if ctx is done first, or ErrStopped if Stop is called while it
+// waits.
 func (e *S3Elector) WaitForLeadership(ctx context.Context) error {
-	if e.IsLeader() {
-		return nil
-	}
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case isLeader := <-e.leadershipChan:
-		if isLeader {
+	for {
+		e.mu.RLock()
+		leader := e.holdsLease()
+		cycleDone := e.electionCycleDone
+		e.mu.RUnlock()
+		if leader {
 			return nil
 		}
-		return fmt.Errorf("lost leadership while waiting")
+
+		// Leadership only starts at the end of an election cycle
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-cycleDone:
+		}
+
+		e.mu.RLock()
+		started := e.started
+		e.mu.RUnlock()
+		if !started {
+			return ErrStopped
+		}
 	}
 }
 
@@ -329,10 +347,8 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 		e.mu.Lock()
 		e.lastCheckTime = time.Now()
 		// Signal waiting routines
-		if e.electionCycleDone != nil {
-			close(e.electionCycleDone)
-			e.electionCycleDone = make(chan struct{})
-		}
+		close(e.electionCycleDone)
+		e.electionCycleDone = make(chan struct{})
 		e.mu.Unlock()
 	}()
 
@@ -445,8 +461,6 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 						e.logger.Warn("OnLoseLeadership hook failed", "error", err)
 					}
 				}
-
-				e.notifyLeadershipChange(false)
 			}
 			// A failed peer check may mean the leader is going away, so read
 			// storage every FrequentInterval until a read finds it again.
@@ -491,8 +505,6 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 					e.logger.Warn("OnLoseLeadership hook failed", "error", err)
 				}
 			}
-
-			e.notifyLeadershipChange(false)
 		}
 		return false
 	}
@@ -533,14 +545,6 @@ func (e *S3Elector) performElectionCycle(ctx context.Context, stable bool) bool 
 				return false
 			}
 		}
-
-		// Skip the notification if Stop stepped down while the hook ran, so
-		// it doesn't arrive after Stop's "false".
-		e.mu.Lock()
-		if e.isLeader {
-			e.notifyLeadershipChange(true)
-		}
-		e.mu.Unlock()
 	}
 	return false
 }
@@ -709,7 +713,6 @@ func (e *S3Elector) stepDownIfLeaseExpired(ctx context.Context, cfg *ElectorConf
 			e.logger.Warn("OnLoseLeadership hook failed", "error", err)
 		}
 	}
-	e.notifyLeadershipChange(false)
 }
 
 // incrementFailureCount increments the consecutive failure count
@@ -717,16 +720,6 @@ func (e *S3Elector) incrementFailureCount() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.consecutiveFails++
-}
-
-// notifyLeadershipChange notifies about leadership changes
-func (e *S3Elector) notifyLeadershipChange(isLeader bool) {
-	// Send non-blocking notification to leadership channel
-	select {
-	case e.leadershipChan <- isLeader:
-	default:
-		// Channel is full, skip
-	}
 }
 
 // EnablePeerMode enables peer mode with the provided CA certificate

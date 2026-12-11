@@ -419,14 +419,6 @@ func TestStopDuringAcquireHook(t *testing.T) {
 	if len(events) != 2 || events[0] != "acquire" || events[1] != "lose" {
 		t.Errorf("got hook calls %v, want [acquire lose]", events)
 	}
-	select {
-	case isLeader := <-elector.leadershipChan:
-		if isLeader {
-			t.Error("last leadership notification was true, want false")
-		}
-	default:
-		t.Error("Stop didn't send a leadership notification")
-	}
 	data, _, err := store.Get(context.Background(), key)
 	if err != nil {
 		t.Fatal(err)
@@ -1486,5 +1478,74 @@ func TestLeaseFencing(t *testing.T) {
 				t.Fatal("should be leader again once storage recovers")
 			}
 		})
+	}
+}
+
+// TestWaitForLeadership checks that:
+//  1. WaitForLeadership waits until this instance is actually leader, even
+//     if it led and lost leadership before the call.
+//  2. All callers waiting at once are woken.
+//  3. Calling Stop wakes anyone still waiting, with ErrStopped.
+func TestWaitForLeadership(t *testing.T) {
+	elector, store := newCountingElector(t, nil, ElectorConfig{
+		FrequentInterval: 50 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := elector.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = elector.Stop() }()
+	if err := elector.WaitForLeadership(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lose leadership with nobody waiting
+	store.failPuts.Store(true)
+	for elector.IsLeader() {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	results := make(chan bool, 2)
+	for range 2 {
+		go func() {
+			err := elector.WaitForLeadership(ctx)
+			results <- err == nil && elector.IsLeader()
+		}()
+	}
+	select {
+	case <-results:
+		t.Fatal("WaitForLeadership returned while not leader")
+	case <-time.After(300 * time.Millisecond):
+	}
+	store.failPuts.Store(false)
+	for range 2 {
+		select {
+		case ok := <-results:
+			if !ok {
+				t.Fatal("WaitForLeadership returned without leadership")
+			}
+		case <-ctx.Done():
+			t.Fatal("a waiter never woke after leadership was regained")
+		}
+	}
+
+	// A waiter that will never lead wakes with an error on Stop
+	follower, _ := newCountingElector(t,
+		&LeaderRecord{LeaderID: "server-2", LastUpdated: time.Now().Add(time.Hour)}, ElectorConfig{})
+	if err := follower.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- follower.WaitForLeadership(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	_ = follower.Stop()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, ErrStopped) {
+			t.Fatalf("WaitForLeadership returned %v after Stop, want ErrStopped", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop didn't wake a waiter")
 	}
 }
