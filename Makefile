@@ -39,7 +39,9 @@ lint: ## Run golangci-lint, shellcheck, actionlint and zizmor
 	@$(GOTOOL) golangci-lint run
 	@mise exec -- shellcheck scripts/git-hooks/*
 	@mise exec -- $(GOTOOL) actionlint
-	@mise exec -- zizmor --quiet .github
+	@# -qq hides zizmor's notes on offline mode and lockfile support. Strict
+	@# collection fails on files it can't parse rather than warning.
+	@mise exec -- zizmor -qq --strict-collection .github
 
 precommit: ## Check formatting, go.mod, the actions lockfile and lint (read-only)
 	@UNFORMATTED=$$(gofmt -l .); \
