@@ -2,5 +2,5 @@
 # Copyright The Podplane Authors
 # SPDX-License-Identifier: Apache-2.0
 
-# Workflow, lockfile and Dependabot changes need a maintainer's review
-/.github/ @podplane/maintainers
+# Every change needs a maintainer's review
+* @podplane/maintainers
