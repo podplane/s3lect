@@ -36,7 +36,7 @@ scripts/git-hooks/   # pre-commit and commit-msg hooks
 
 - **Safety first.** Changes to the election loop, leases, terms or shutdown must keep the guarantees in the README's "Guarantees and Assumptions" section, and `TestSimulatedElection` must pass. Run it with more seeds when touching that code.
 - **No dependencies.** The main module uses only the standard library. Don't add any without explicit approval.
-- **Go version.** `go.mod`'s `go` line is the oldest supported Go release, and its `toolchain` line is the newest. Don't use language or library features newer than the `go` line; CI tests on it.
+- **Go version.** `go.mod`'s `go` line is the oldest Go release still supported, or the oldest s3lect needs if that's newer. Its `toolchain` line is the newest release. Don't use language or library features newer than the `go` line; CI tests on it.
 - **Tests.** Use the standard `testing` package and hand-written fakes, no mock libraries. Put timing-dependent tests in `synctest` bubbles (`runSynctest` or `synctest.Test`) so they don't depend on machine load. Tests that use real network servers can't use `synctest`.
 - **Versioning.** Releases follow semantic versioning, so breaking changes to the public API need a new major version.
 - **Standards.** Follow `STANDARDS.md` in `podplane/workspace`.
