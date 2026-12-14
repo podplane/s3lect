@@ -190,26 +190,37 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 func TestTakeoverWait(t *testing.T) {
 	const interval, timeout, grace = 100 * time.Millisecond, 300 * time.Millisecond, 50 * time.Millisecond
 	waitedOut := timeout + grace + interval
-	now := time.Now()
 	for _, tc := range []struct {
 		name   string
-		record *LeaderRecord
+		record func(now time.Time) *LeaderRecord
 		wait   bool
 	}{
-		{"no record", nil, false},
-		{"resigned", &LeaderRecord{LeaderID: "server-2", LastUpdated: now, ResignedAt: &now}, false},
-		{"resigned before v1.1.0", &LeaderRecord{LeaderID: "server-2"}, false},
-		{"just timed out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-timeout)}, true},
-		{"almost waited out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-waitedOut + 20*time.Millisecond)}, true},
-		{"waited out", &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-waitedOut)}, false},
+		{"no record", func(time.Time) *LeaderRecord { return nil }, false},
+		{"resigned", func(now time.Time) *LeaderRecord {
+			return &LeaderRecord{LeaderID: "server-2", LastUpdated: now, ResignedAt: &now}
+		}, false},
+		{"resigned before v1.1.0", func(time.Time) *LeaderRecord { return &LeaderRecord{LeaderID: "server-2"} }, false},
+		{"just timed out", func(now time.Time) *LeaderRecord {
+			return &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-timeout)}
+		}, true},
+		{"almost waited out", func(now time.Time) *LeaderRecord {
+			return &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-waitedOut + time.Millisecond)}
+		}, true},
+		{"waited out", func(now time.Time) *LeaderRecord {
+			return &LeaderRecord{LeaderID: "server-2", LastUpdated: now.Add(-waitedOut)}
+		}, false},
 		// Written by another instance with our ID, or by a version without tokens
-		{"our ID, just timed out", &LeaderRecord{LeaderID: "server-1", LeaderToken: "token-2", LastUpdated: now.Add(-timeout)}, true},
+		{"our ID, just timed out", func(now time.Time) *LeaderRecord {
+			return &LeaderRecord{LeaderID: "server-1", LeaderToken: "token-2", LastUpdated: now.Add(-timeout)}
+		}, true},
 		// Written by this instance before it restarted
-		{"our own active record", &LeaderRecord{LeaderID: "server-1", LeaderToken: "token-1", LastUpdated: now}, false},
+		{"our own active record", func(now time.Time) *LeaderRecord {
+			return &LeaderRecord{LeaderID: "server-1", LeaderToken: "token-1", LastUpdated: now}
+		}, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		runSynctest(t, tc.name, func(t *testing.T) {
 			acquired := 0
-			elector, store := newCountingElector(t, tc.record, ElectorConfig{
+			elector, store := newCountingElector(t, tc.record(time.Now()), ElectorConfig{
 				FrequentInterval: interval, LeaderTimeout: timeout, LeaderShutdownGrace: grace, ServerTokenPath: writeTokenFile(t, "token-1"),
 				OnAcquireLeadership: func(context.Context) error { acquired++; return nil },
 			})
