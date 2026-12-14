@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# S3lect <https://s3lect.dev>
+# Copyright The Podplane Authors
+# SPDX-License-Identifier: Apache-2.0
+set -eo pipefail
+
+echo "Running pre-commit checks..."
+make precommit
+echo "Pre-commit checks passed."

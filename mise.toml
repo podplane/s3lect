@@ -4,6 +4,12 @@
 #
 # Pinned non-Go development tools. Run `make setup` to install them.
 
+min_version = "2026.10.7"
+
 [tools]
+# GitHub CLI, which runs the gh actions-lock extension (pinned in the Makefile)
+gh = "2.106.1"
+# Shell script linter; actionlint also uses it to check workflow run: steps
+shellcheck = "0.12.0"
 # GitHub Actions security linter
 zizmor = "1.33.1"

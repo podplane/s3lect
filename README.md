@@ -206,6 +206,20 @@ The default `FrequentInterval` of 5 seconds is 2.5 times that worst case. If you
 - **Scalability**: Follower count doesn't significantly impact leader object storage operations in peer mode
 - **Dependencies**: Only requires object storage, standard HTTP client, and synchronized clocks (see [Clock Synchronization](#clock-synchronization))
 
+## Development
+
+You need Go and [mise](https://mise.jdx.dev). Run `make setup` once to install the other pinned tools, including the GitHub CLI, and the git hooks. Run `gh auth login` if you haven't before, as `gh actions-lock` needs it. Then:
+
+- `make test` runs the tests with the race detector
+- `make lint` runs golangci-lint, shellcheck on the shell scripts, and lints the GitHub Actions workflows with actionlint and zizmor
+- `make precommit` runs the fast, read-only checks that the pre-commit hook runs before each commit
+
+Run `make help` to list every target. Commits need a DCO sign-off (`git commit -s`), which the commit-msg hook checks.
+
+## Releases
+
+S3lect is a Go module, so a release is a semantic version tag on `main`, such as `v1.2.0`, which Go fetches from the module proxy. There are no binaries or release artifacts. To release, run `make tag VERSION=v1.2.0` on a commit whose CI has passed, then push the tag.
+
 ## License
 
 S3lect is licensed under the Apache License, Version 2.0.
