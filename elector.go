@@ -150,6 +150,10 @@ type ElectorConfig struct {
 	// PeerCACert is the CA certificate for validating peer HTTPS connections
 	PeerCACert []byte
 
+	// SkipStorageCheck stops the elector running CheckStorage before it
+	// creates the lockfile. Skip it only for storage you've already verified.
+	SkipStorageCheck bool
+
 	// OnAcquireLeadership is called after successfully claiming leadership in S3.
 	// This is useful for critical operations like attaching network interfaces.
 	// Returning an error is the same as calling Resign: OnLoseLeadership

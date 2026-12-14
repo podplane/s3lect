@@ -25,7 +25,7 @@ Leader-only work (from the start of `OnAcquireLeadership` to the end of `OnLoseL
 - clocks are within 2 seconds of each other (see [Clock Synchronization](#clock-synchronization))
 - every instance uses the same `FrequentInterval`, `LeaderTimeout` and `LeaderShutdownGrace` settings
 - `OnLoseLeadership` finishes within `LeaderShutdownGrace`
-- your storage applies `PutIfMatch` conditions atomically, and returns promptly when `ctx` is cancelled
+- your storage applies `PutIfMatch` conditions atomically, and returns promptly when `ctx` is cancelled (s3lect checks that it applies them at all; see [Storage Interface](#storage-interface))
 
 A process can still pause after checking `IsLeader()` and write once another instance has taken over. If that would cause damage, include the leadership term in your writes and reject older ones, which works even if clocks drift (see [Fencing Leader-Only Work](#fencing-leader-only-work)).
 
@@ -137,6 +137,7 @@ S3lect is configured through the `ElectorConfig` structure:
 - **InfrequentInterval**: Follower storage polling interval once a leader is established, when peer mode is off (default: 30s). Must be at least FrequentInterval
 - **LeaderTimeout**: How long a leader can go without renewing its record before it stops leading (default: 15s). Others take over `LeaderShutdownGrace + FrequentInterval` after that
 - **LeaderShutdownGrace**: Time a leader gets after `LeaderTimeout` to shut down leader-only work before another instance can take over; set it above your slowest shutdown (default: `LeaderTimeout / 5`, 3s). `Stop()` gives it at least this long too, and never cuts the shutdown short
+- **SkipStorageCheck**: Don't run `CheckStorage` before creating the lockfile (default: false). See [Storage Interface](#storage-interface)
 - **PeerMode**: Enable HTTP-based leader health checks (default: false)
 - **PeerHealthPath**: HTTP path for the peer leader health check endpoint (default: "/health/leadership")
 - **PeerTimeout**: Timeout for peer health check requests (default: 3s)
@@ -156,6 +157,8 @@ S3lect requires a storage implementation providing:
 - `PutIfMatch(ctx, key, data, etag)` - Conditional put operation (using ETag from `Get`). An empty ETag means the object must not exist yet (If-None-Match: *)
 
 Both must return promptly once `ctx` is cancelled or past its deadline, as s3lect relies on this to step down and fail over on time.
+
+Some S3-compatible stores ignore `If-Match` or `If-None-Match`, which would let two instances lead at once. `s3lect.CheckStorage(ctx, storage, lockfilePath)` tests both with a few requests to a probe object next to the lockfile (`lockfilePath` + `.check`), and returns an error wrapping `ErrConditionalWritesUnsupported` if storage ignores them. It can't prove the conditions are atomic. Electors run it before creating the lockfile, and won't create it if the check fails; set `SkipStorageCheck` to turn that off. Tools can also call it directly, for example from a command that verifies storage.
 
 Pass the storage implementation as `Storage` in `S3ElectorOptions` (required).
 

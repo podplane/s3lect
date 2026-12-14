@@ -805,6 +805,7 @@ func TestS3Elector(t *testing.T) {
 
 		config := &ElectorConfig{
 			LockfilePath:     "race-check.json",
+			SkipStorageCheck: true, // so it doesn't add to the calls
 			ServerID:         "race-instance",
 			ServerAddr:       "race-host:8443",
 			FrequentInterval: 100 * time.Millisecond,
@@ -1211,6 +1212,7 @@ func newCountingElector(t *testing.T, record *LeaderRecord, cfg ElectorConfig) (
 		t.Fatal(err)
 	}
 	cfg.LockfilePath, cfg.ServerID, cfg.ServerAddr = "leader.json", "server-1", "localhost:8443"
+	cfg.SkipStorageCheck = true // so it doesn't add to the counts
 	if record != nil {
 		data, err := json.Marshal(record)
 		if err != nil {
@@ -1363,6 +1365,7 @@ func testElectionLoopIntervals(t *testing.T) {
 		elector, err := NewS3Elector(S3ElectorOptions{Storage: store, Config: &ElectorConfig{
 			LockfilePath: "leader.json", ServerID: id, ServerAddr: id + ":8443",
 			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: infrequent, LeaderTimeout: 200 * time.Millisecond,
+			SkipStorageCheck: true, // so it doesn't add to the counts
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -1444,6 +1447,7 @@ func TestPeerModeIgnoresInfrequentInterval(t *testing.T) {
 			LockfilePath: "leader.json", ServerID: id, ServerAddr: addr, ServerTokenPath: writeTokenFile(t, "token-"+strings.TrimPrefix(id, "server-")),
 			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: 10 * time.Second, LeaderTimeout: 200 * time.Millisecond,
 			PeerMode: true, PeerCACert: caCert,
+			SkipStorageCheck: true, // so it doesn't add to the counts
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -2335,7 +2339,7 @@ func simulateElection(t *testing.T, seed uint64) {
 	electors := make([]*S3Elector, count)
 	for i := range electors {
 		cfg := &ElectorConfig{
-			LockfilePath: "leader.json", ServerID: fmt.Sprintf("server-%d", i),
+			LockfilePath: "leader.json", ServerID: fmt.Sprintf("server-%d", i), SkipStorageCheck: true,
 			FrequentInterval: frequent, InfrequentInterval: 2 * frequent, LeaderTimeout: timeout, LeaderShutdownGrace: grace,
 			OnAcquireLeadership: func(ctx context.Context) error {
 				term, _ := LeaderTerm(ctx)
@@ -2437,4 +2441,117 @@ func simulateElection(t *testing.T, seed uint64) {
 	if acquisitions < 10 {
 		t.Errorf("only %d leadership terms in %s, want regular failover", acquisitions, runFor)
 	}
+}
+
+// brokenStorage wraps a Storage and breaks its conditional writes in the ways
+// some S3-compatible stores do.
+type brokenStorage struct {
+	Storage
+	ignoreIfMatch, ignoreIfNoneMatch, dropWrites bool
+}
+
+func (s *brokenStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
+	if s.dropWrites {
+		return nil
+	}
+	if (etag != "" && s.ignoreIfMatch) || (etag == "" && s.ignoreIfNoneMatch) {
+		// Write over whatever is there
+		_, etag, _ = s.Get(ctx, key)
+	}
+	return s.Storage.PutIfMatch(ctx, key, data, etag)
+}
+
+func TestCheckStorage(t *testing.T) {
+	newMock := func(t *testing.T) *MockStorage {
+		mock, err := NewMockStorage(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mock
+	}
+
+	for name, broken := range map[string]brokenStorage{
+		"IgnoresIfMatch":     {ignoreIfMatch: true},
+		"IgnoresIfNoneMatch": {ignoreIfNoneMatch: true},
+		"DropsWrites":        {dropWrites: true},
+	} {
+		// Run each with and without a probe left by an earlier check
+		for _, probeExists := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/probeExists=%t", name, probeExists), func(t *testing.T) {
+				mock := newMock(t)
+				if probeExists {
+					if err := mock.PutIfMatch(t.Context(), "leader.json.check", []byte("{}"), ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				store := broken
+				store.Storage = mock
+				if err := CheckStorage(t.Context(), &store, "leader.json"); !errors.Is(err, ErrConditionalWritesUnsupported) {
+					t.Fatalf("CheckStorage returned %v, want ErrConditionalWritesUnsupported", err)
+				}
+			})
+		}
+	}
+
+	// Several instances checking at once each change the probe while the
+	// others check it, which must not fail their checks
+	t.Run("Concurrent", func(t *testing.T) {
+		mock := newMock(t)
+		errs := make([]error, 5)
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Go(func() { errs[i] = CheckStorage(t.Context(), mock, "leader.json") })
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Errorf("check %d returned %v", i, err)
+			}
+		}
+	})
+
+	t.Run("ElectorChecksBeforeCreatingLockfile", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mock := newMock(t)
+			elector := newTestElector(t, &brokenStorage{Storage: mock, ignoreIfMatch: true})
+			time.Sleep(time.Minute)
+			if elector.IsLeader() {
+				t.Error("elector leads on storage that ignores If-Match")
+			}
+			if _, _, err := mock.Get(t.Context(), "leader.json"); !errors.Is(err, ErrStorageNotFound) {
+				t.Errorf("lockfile written after a failed check (err %v)", err)
+			}
+		})
+	})
+
+	t.Run("ElectorSkipsCheckWhenLockfileExists", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mock := newMock(t)
+			if err := mock.PutIfMatch(t.Context(), "leader.json", []byte(`{"leaderId":"old"}`), ""); err != nil {
+				t.Fatal(err)
+			}
+			elector := newTestElector(t, mock)
+			if err := elector.WaitForLeadership(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := mock.Get(t.Context(), "leader.json.check"); !errors.Is(err, ErrStorageNotFound) {
+				t.Errorf("probe written though the lockfile exists (err %v)", err)
+			}
+		})
+	})
+}
+
+// newTestElector starts an elector on store that stops when the test ends.
+func newTestElector(t *testing.T, store Storage) *S3Elector {
+	elector, err := NewS3Elector(S3ElectorOptions{Storage: store, Config: &ElectorConfig{
+		LockfilePath: "leader.json", ServerID: "server-1", ServerAddr: "server-1:8443",
+	}, Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := elector.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = elector.Stop() })
+	return elector
 }

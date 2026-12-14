@@ -788,6 +788,11 @@ func (e *S3Elector) attemptLeadership(ctx context.Context, cfg *ElectorConfig, c
 	etag := ""
 	if currentRecord != nil {
 		etag = currentRecord.Metadata.ETag
+	} else if !cfg.SkipStorageCheck {
+		// Make sure storage can stop two instances creating it at once
+		if err := CheckStorage(ctx, e.storage, cfg.LockfilePath); err != nil {
+			return time.Time{}, fmt.Errorf("storage check failed: %w", err)
+		}
 	}
 
 	// Create new leader record with conditional write
