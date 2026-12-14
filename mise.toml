@@ -1,0 +1,9 @@
+# S3lect <https://s3lect.dev>
+# Copyright The Podplane Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pinned non-Go development tools. Run `make setup` to install them.
+
+[tools]
+# GitHub Actions security linter
+zizmor = "1.33.1"
