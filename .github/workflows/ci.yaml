@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint_and_test:
+  lint-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -52,7 +52,7 @@ jobs:
   # still supported, or the oldest s3lect needs if that's newer. It's 1.27.0
   # because synctest tests crash under -race before Go 1.27 (golang/go#76691).
   # Its toolchain line, used above, is the newest.
-  test_oldest_go:
+  test-oldest-go:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -74,7 +74,7 @@ jobs:
 
   # Fails if actions.lock is missing an action, or a locked commit can't be
   # verified upstream
-  verify_actions_lock:
+  verify-actions-lock:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
