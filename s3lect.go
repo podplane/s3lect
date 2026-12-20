@@ -386,7 +386,7 @@ func (e *S3Elector) GetLeadershipStatus() *LeadershipStatus {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	return &LeadershipStatus{
+	status := &LeadershipStatus{
 		IsLeader:         e.holdsLease(),
 		LeaderID:         e.currentLeaderID,
 		LeaderAddr:       e.currentLeaderAddr,
@@ -398,6 +398,10 @@ func (e *S3Elector) GetLeadershipStatus() *LeadershipStatus {
 		LastElectionTime: e.lastElectionTime,
 		ConsecutiveFails: e.consecutiveFails,
 	}
+	if status.IsLeader {
+		status.LeaseExpiresAt = e.leaseExpires
+	}
+	return status
 }
 
 // electionLoop runs the main leader election loop

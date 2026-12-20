@@ -76,7 +76,9 @@ type Elector interface {
 	GetConfig() *ElectorConfig
 }
 
-// LeadershipStatus contains detailed information about current leadership
+// LeadershipStatus is a snapshot of the election from this instance's perspective.
+// LeaseExpiresAt is zero unless this instance is the leader. The lease can
+// be renewed or leadership can end before that deadline.
 type LeadershipStatus struct {
 	ServerID         string    `json:"serverID"`
 	LockfilePath     string    `json:"lockfilePath"`
@@ -88,6 +90,7 @@ type LeadershipStatus struct {
 	LeaderLastSeen   time.Time `json:"leaderLastSeen"`
 	LastElectionTime time.Time `json:"lastElectionTime"`
 	ConsecutiveFails int       `json:"consecutiveFails"`
+	LeaseExpiresAt   time.Time `json:"leaseExpiresAt,omitzero"`
 }
 
 // ElectorConfig contains configuration for leader election

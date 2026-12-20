@@ -1241,6 +1241,37 @@ func newCountingElector(t *testing.T, record *LeaderRecord, cfg ElectorConfig) (
 	return elector, store
 }
 
+// TestLeaseExpiresAt checks that only successful writes extend the local
+// lease and that status stops reporting it at the exact expiry time.
+func TestLeaseExpiresAt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		elector, store := newCountingElector(t, nil, ElectorConfig{})
+		timeout := elector.GetConfig().LeaderTimeout
+		check := func(leader bool, expires time.Time) {
+			t.Helper()
+			status := elector.GetLeadershipStatus()
+			if status.IsLeader != leader || !status.LeaseExpiresAt.Equal(expires) {
+				t.Fatalf("IsLeader = %t, LeaseExpiresAt = %v, want %t, %v", status.IsLeader, status.LeaseExpiresAt, leader, expires)
+			}
+		}
+
+		check(false, time.Time{})
+		elector.performElectionCycle(t.Context(), false)
+		check(true, time.Now().Add(timeout))
+		time.Sleep(time.Second)
+		elector.performElectionCycle(t.Context(), false)
+		expires := time.Now().Add(timeout)
+		check(true, expires)
+
+		store.failPuts.Store(true)
+		time.Sleep(time.Second)
+		elector.performElectionCycle(t.Context(), false)
+		check(true, expires)
+		time.Sleep(time.Until(expires))
+		check(false, time.Time{})
+	})
+}
+
 // TestElectionCycleStability checks which outcomes let the next cycle wait
 // InfrequentInterval. Only a follower that found an active leader may wait.
 func TestElectionCycleStability(t *testing.T) {
@@ -1843,6 +1874,9 @@ func TestResign(t *testing.T) {
 		elector.Resign()
 		if elector.IsLeader() {
 			t.Fatal("still leader straight after Resign")
+		}
+		if got := elector.GetLeadershipStatus().LeaseExpiresAt; !got.IsZero() {
+			t.Fatalf("LeaseExpiresAt after Resign = %v, want zero", got)
 		}
 		waitFor(t, "the record to be resigned", func() bool { return recordResigned(t, store) })
 		if lost.Load() != 1 {
