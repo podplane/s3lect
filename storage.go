@@ -21,15 +21,29 @@ var (
 	ErrConditionalWritesUnsupported = errors.New("object storage provider doesn't appear to support the If-Match and If-None-Match preconditions s3lect needs")
 )
 
-// Storage provides an abstraction for object storage operations
+// Storage reads and conditionally writes the leader election lockfile.
 type Storage interface {
-	// Get retrieves an object from storage and returns its contents and its etag
-	// Returns ErrStorageNotFound if object does not exist
+	// Get returns the object's contents and ETag, or ErrStorageNotFound if absent.
 	Get(ctx context.Context, key string) (data []byte, etag string, err error)
 
-	// PutIfMatch stores an object only if the ETag matches (empty string = must not exist)
-	// Returns ErrStoragePrecondition if ETag doesn't match
+	// PutIfMatch replaces an object only if its ETag matches. An empty ETag
+	// requires a new object. Return ErrStoragePrecondition if the condition fails.
 	PutIfMatch(ctx context.Context, key string, data []byte, etag string) error
+}
+
+// etagWriter lets a leader renew without reading the lockfile first.
+type etagWriter interface {
+	// PutIfMatchETag follows PutIfMatch's rules and returns the new ETag
+	// from the write response. A later read could return another writer's ETag.
+	PutIfMatchETag(ctx context.Context, key string, data []byte, etag string) (string, error)
+}
+
+// putIfMatch keeps the probe, claims, renewals and resignations on the same write path.
+func putIfMatch(ctx context.Context, s Storage, key string, data []byte, etag string) (string, error) {
+	if w, ok := s.(etagWriter); ok {
+		return w.PutIfMatchETag(ctx, key, data, etag)
+	}
+	return "", s.PutIfMatch(ctx, key, data, etag)
 }
 
 // CheckStorage checks that s honours PutIfMatch's conditions, using a probe
@@ -50,7 +64,7 @@ func CheckStorage(ctx context.Context, s Storage, lockfilePath string) error {
 	// Every write gives it new content, so every write changes its ETag.
 	_, etag, err := s.Get(ctx, key)
 	if errors.Is(err, ErrStorageNotFound) {
-		err = s.PutIfMatch(ctx, key, []byte(rand.Text()), "")
+		_, err = putIfMatch(ctx, s, key, []byte(rand.Text()), "")
 		if err != nil && !errors.Is(err, ErrStoragePrecondition) {
 			return fmt.Errorf("creating %s: %w", key, err)
 		}
@@ -65,13 +79,13 @@ func CheckStorage(ctx context.Context, s Storage, lockfilePath string) error {
 
 	// These must fail whatever other instances are doing: nothing deletes the
 	// probe, and no object has a random ETag
-	switch err := s.PutIfMatch(ctx, key, []byte(rand.Text()), rand.Text()); {
+	switch _, err := putIfMatch(ctx, s, key, []byte(rand.Text()), rand.Text()); {
 	case err == nil:
 		return fmt.Errorf("%w: it accepted a write with the wrong ETag (If-Match ignored)", ErrConditionalWritesUnsupported)
 	case !errors.Is(err, ErrStoragePrecondition):
 		return fmt.Errorf("writing %s with the wrong ETag: %w", key, err)
 	}
-	switch err := s.PutIfMatch(ctx, key, []byte(rand.Text()), ""); {
+	switch _, err := putIfMatch(ctx, s, key, []byte(rand.Text()), ""); {
 	case err == nil:
 		return fmt.Errorf("%w: it accepted a create of an object that already exists (If-None-Match ignored)", ErrConditionalWritesUnsupported)
 	case !errors.Is(err, ErrStoragePrecondition):
@@ -82,7 +96,7 @@ func CheckStorage(ctx context.Context, s Storage, lockfilePath string) error {
 	// changed the probe since we read it, read it again and retry.
 	const attempts = 5
 	for range attempts {
-		switch err := s.PutIfMatch(ctx, key, []byte(rand.Text()), etag); {
+		switch _, err := putIfMatch(ctx, s, key, []byte(rand.Text()), etag); {
 		case err == nil:
 			return nil
 		case !errors.Is(err, ErrStoragePrecondition):

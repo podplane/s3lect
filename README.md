@@ -39,7 +39,7 @@ A process can still pause after checking `IsLeader()` and write once another ins
 
 2. **Followers evaluate leader status**:
    - If no lockfile exists → attempt to become leader, using empty ETag
-   - If the leader has resigned → attempt to become leader, using last known ETag
+   - If the leader has resigned → respect any successor preference, then try to claim the record using the last known ETag
    - If the leader hasn't updated within `LeaderTimeout + LeaderShutdownGrace + FrequentInterval` → attempt to become leader, using last known ETag. A leader that can't renew stops leading at `LeaderTimeout`, even if it's cut off from object storage. `LeaderShutdownGrace` gives it time to shut down its leader-only work, and `FrequentInterval` absorbs clock skew, avoiding a "split-brain" scenario
    - If the lockfile is this instance's own, written before it restarted (see `ServerTokenPath`) → take it back straight away
 
@@ -55,9 +55,15 @@ A process can still pause after checking `IsLeader()` and write once another ins
 
 6. **Resigning**: `Resign()` gives up leadership but keeps the instance in the election, for example when it can't do the leader's work. It steps down straight away, runs `OnLoseLeadership`, and marks the lockfile resigned so another instance takes over at its next check. The instance won't claim leadership again until every follower has had a chance to: at least `LeaderTimeout`, and one follower check interval (`FrequentInterval` in peer mode, `InfrequentInterval` otherwise) plus `FrequentInterval`. That's 15 seconds with the defaults in peer mode, and 35 seconds without it.
 
+To give one server a head start, call `(*S3Elector).ResignTo(serverID)`. Like `Resign()`, it returns before cleanup finishes. After cleanup and a successful resignation write, `OnResigned(successor)` can notify that server to call `Wake()`. This skips the poll delay and the HTTP check of the old leader. Return promptly from the callback and don't call `Stop()` directly.
+
+The preferred successor can claim the lock immediately. Other servers wait until `resignedAt + FrequentInterval + HandoverGrace` (7 seconds by default). If they see the resignation before then, they schedule a check at the deadline. Clock skew and write latency can shorten the head start. Older versions may ignore the preference. An empty server ID skips the preference and callback.
+
 ### Polling Modes
 
-Followers check on the leader in one of the two modes below. The leader itself always renews its record every `FrequentInterval` (default: 5 seconds), which must be less than `LeaderTimeout`. A leader that resigns marks its record as such, so the next check takes over straight away.
+Followers check on the leader in one of the two modes below. The leader renews its record every `FrequentInterval` (default: 5 seconds), which must be less than `LeaderTimeout`.
+
+In both modes, if a follower finds an expired lease but it's too early to take over, it checks storage again at the takeover deadline or its next regular poll, whichever comes first.
 
 **Frequent + Infrequent (default)**
 - Followers always read object storage directly
@@ -70,7 +76,7 @@ Followers check on the leader in one of the two modes below. The leader itself a
 - During transitions, followers read object storage every `FrequentInterval`, as above
 - Once they've found an active leader, followers check its health via its HTTPS API every `FrequentInterval` instead of reading storage (see [Peer Communication Protocol](#peer-communication-protocol))
 - If a peer check fails, followers read storage straight away and go back to transitions
-- No storage reads while the leader is healthy, and fast failover (at most `LeaderTimeout + LeaderShutdownGrace + 2 × FrequentInterval`, 28 seconds with the defaults)
+- No storage reads while the leader is healthy. After a crash, followers can normally take over 23 seconds after the last renewal with the defaults.
 - `InfrequentInterval` isn't used
 - Every instance must serve the peer health endpoint, either with `NewHealthServer` or by adding `NewLeadershipHandler` to an existing HTTPS server
 
@@ -83,6 +89,7 @@ The object storage file format is a JSON document with the following fields:
 - `leaderToken`: Token identifying the instance that wrote the record, so a record counts as an instance's own only if both `leaderID` and `leaderToken` match
 - `term`: Leadership term, which goes up by one each time an instance claims the lockfile and stays the same while it renews it (see [Fencing Leader-Only Work](#fencing-leader-only-work))
 - `lastUpdated`: Timestamp of the last update to the leader record
+- `resignedAt`, `successor`: Resignation timestamp and optional preferred server ID, cleared on the next claim
 
 e.g.
 
@@ -96,7 +103,7 @@ e.g.
 }
 ```
 
-When a leader resigns, it adds a `resignedAt` timestamp so others can take over straight away.
+When a leader resigns, `resignedAt` marks the start of any successor preference window.
 
 ### Peer Communication Protocol
 
@@ -137,6 +144,7 @@ S3lect is configured through the `ElectorConfig` structure:
 - **InfrequentInterval**: Follower storage polling interval once a leader is established, when peer mode is off (default: 30s). Must be at least FrequentInterval
 - **LeaderTimeout**: How long a leader can go without renewing its record before it stops leading (default: 15s). Others take over `LeaderShutdownGrace + FrequentInterval` after that
 - **LeaderShutdownGrace**: Time a leader gets after `LeaderTimeout` to shut down leader-only work before another instance can take over; set it above your slowest shutdown (default: `LeaderTimeout / 5`, 3s). `Stop()` gives it at least this long too, and never cuts the shutdown short
+- **HandoverGrace**: Extra time for the preferred successor to claim the lock (default: 2s). Each contender uses its own setting, so set it consistently. Increase it for slow notifications or claims, at the cost of slower fallback if the successor is unavailable. It doesn't affect ordinary resignation or crash recovery.
 - **SkipStorageCheck**: Don't run `CheckStorage` before creating the lockfile (default: false). See [Storage Interface](#storage-interface)
 - **PeerMode**: Enable HTTP-based leader health checks (default: false)
 - **PeerHealthPath**: HTTP path for the peer leader health check endpoint (default: "/health/leadership")
@@ -157,6 +165,8 @@ S3lect requires a storage implementation providing:
 - `PutIfMatch(ctx, key, data, etag)` - Conditional put operation (using ETag from `Get`). An empty ETag means the object must not exist yet (If-None-Match: *)
 
 Both must return promptly once `ctx` is cancelled or past its deadline, as s3lect relies on this to step down and fail over on time.
+
+To skip the read before renewal, implement `PutIfMatchETag(ctx context.Context, key string, data []byte, etag string) (string, error)` with the same conditions and cancellation behavior as `PutIfMatch`. Return the ETag **from the write response**. A later read could pick up another writer's version. On an error or empty ETag, s3lect reads the record before renewing again.
 
 Some S3-compatible stores ignore `If-Match` or `If-None-Match`, which would let two instances lead at once. `s3lect.CheckStorage(ctx, storage, lockfilePath)` tests both with a few requests to a probe object next to the lockfile (`lockfilePath` + `.check`), and returns an error wrapping `ErrConditionalWritesUnsupported` if storage ignores them. It can't prove the conditions are atomic. Electors run it before creating the lockfile, and won't create it if the check fails; set `SkipStorageCheck` to turn that off. Tools can also call it directly, for example from a command that verifies storage.
 
@@ -183,6 +193,8 @@ OnAcquireLeadership: func(ctx context.Context) error {
 },
 ```
 
+`elector.HoldsTerm(term)` checks the acquired term and live local lease together. It stops returning true immediately on resignation or expiry, even if a late renewal succeeds. This local check doesn't replace fencing at the resource.
+
 Terms live in the lockfile, so deleting it starts the count again from 1. Never delete the lockfile of a running election.
 
 ### Clock Synchronization
@@ -205,7 +217,8 @@ The default `FrequentInterval` of 5 seconds is 2.5 times that worst case. If you
 
 ## Operational Characteristics
 
-- **Failover time**: assuming storage calls and peer checks respond promptly, after a leader crashes, with the defaults, 23-28 seconds in peer mode (`LeaderTimeout + LeaderShutdownGrace + FrequentInterval`, plus up to one `FrequentInterval` to notice) and 23-45 seconds without it (up to `LeaderTimeout + InfrequentInterval`); after a leader resigns, at a follower's next check (`FrequentInterval` in peer mode, `InfrequentInterval` without it). A peer check that hangs adds up to `3 × PeerTimeout + 1.1s`, and a storage call that hangs adds up to `LeaderTimeout`, after which followers give up on it
+- **Crash failover**: With the defaults and prompt responses, expect about 23 seconds from the last renewal in peer mode (`LeaderTimeout + LeaderShutdownGrace + FrequentInterval`) and 23–45 seconds without it. A stalled peer check can add up to `3 × PeerTimeout + 1.1s`, and a stalled storage call up to `LeaderTimeout`.
+- **Resignation**: A follower can take over at its next check unless another server still has [first preference](#core-algorithm).
 - **Scalability**: Follower count doesn't significantly impact leader object storage operations in peer mode
 - **Dependencies**: Only requires object storage, standard HTTP client, and synchronized clocks (see [Clock Synchronization](#clock-synchronization))
 

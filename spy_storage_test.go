@@ -16,11 +16,13 @@ type SpyStorage struct {
 	putIfMatchCalls []PutIfMatchCall
 }
 
+// PutIfMatchCall records the object key and the precondition the caller supplied.
 type PutIfMatchCall struct {
 	Key  string
 	ETag string
 }
 
+// PutIfMatch records each attempt before forwarding it to MockStorage.
 func (s *SpyStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
 	s.mu.Lock()
 	s.putIfMatchCalls = append(s.putIfMatchCalls, PutIfMatchCall{Key: key, ETag: etag})

@@ -141,6 +141,11 @@ type ElectorConfig struct {
 	// cuts it short.
 	LeaderShutdownGrace time.Duration
 
+	// HandoverGrace gives the preferred successor extra time beyond one
+	// FrequentInterval to claim the lock (default: 2s). Set it on all
+	// instances to allow for clock skew and notification delays.
+	HandoverGrace time.Duration
+
 	// PeerMode enables HTTP-based leader health checks to reduce S3 operations
 	PeerMode bool
 
@@ -156,6 +161,11 @@ type ElectorConfig struct {
 	// SkipStorageCheck stops the elector running CheckStorage before it
 	// creates the lockfile. Skip it only for storage you've already verified.
 	SkipStorageCheck bool
+
+	// OnResigned runs after a successful ResignTo write with a nonempty
+	// successor. Notify that server to call Wake. Return promptly and don't
+	// call Stop directly, as with the other hooks.
+	OnResigned func(successor string)
 
 	// OnAcquireLeadership is called after successfully claiming leadership in S3.
 	// This is useful for critical operations like attaching network interfaces.
@@ -214,7 +224,11 @@ func (c *ElectorConfig) Validate() error {
 	if c.LeaderShutdownGrace == 0 {
 		c.LeaderShutdownGrace = c.LeaderTimeout / 5
 	}
-	if c.FrequentInterval < 0 || c.InfrequentInterval < 0 || c.LeaderTimeout < 0 || c.PeerTimeout < 0 || c.LeaderShutdownGrace < 0 {
+	if c.HandoverGrace == 0 {
+		c.HandoverGrace = 2 * time.Second
+	}
+	if c.FrequentInterval < 0 || c.InfrequentInterval < 0 || c.LeaderTimeout < 0 ||
+		c.PeerTimeout < 0 || c.LeaderShutdownGrace < 0 || c.HandoverGrace < 0 {
 		return fmt.Errorf("intervals and timeouts must be positive")
 	}
 	if c.FrequentInterval >= c.LeaderTimeout {

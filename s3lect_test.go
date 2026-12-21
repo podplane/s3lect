@@ -298,6 +298,7 @@ func TestServerToken(t *testing.T) {
 // when Stop is called can't claim leadership again after Stop has resigned.
 func TestStopWaitsForElectionCycle(t *testing.T) { synctest.Test(t, testStopWaitsForElectionCycle) }
 
+// testStopWaitsForElectionCycle pauses a storage read while Stop runs.
 func testStopWaitsForElectionCycle(t *testing.T) {
 	store, err := NewMockStorage(t.TempDir())
 	if err != nil {
@@ -396,6 +397,7 @@ func TestStopDuringAcquireHook(t *testing.T) {
 	}
 }
 
+// testStopDuringAcquireHook checks hook ordering when Stop cancels acquisition.
 func testStopDuringAcquireHook(t *testing.T, returnCtxErr bool) {
 	store, err := NewMockStorage(t.TempDir())
 	if err != nil {
@@ -489,6 +491,7 @@ func testStopDuringAcquireHook(t *testing.T, returnCtxErr bool) {
 	}
 }
 
+// TestS3Elector covers configuration, initial claims, competition and failover.
 func TestS3Elector(t *testing.T) {
 	// Create temp storage
 	tempDir := filepath.Join(os.TempDir(), "s3lect-election-test")
@@ -781,6 +784,10 @@ func TestS3Elector(t *testing.T) {
 		if config.LeaderTimeout == 0 {
 			t.Error("Default leader timeout should be set")
 		}
+		config.HandoverGrace = -time.Second
+		if err := config.Validate(); err == nil {
+			t.Error("accepted negative handover grace")
+		}
 
 		// Interval invariants. The defaults (5s, 30s, 15s) are valid even
 		// though InfrequentInterval is longer than LeaderTimeout.
@@ -877,6 +884,7 @@ func TestS3Elector(t *testing.T) {
 	})
 }
 
+// TestS3ElectorHooks checks leadership callbacks and resignation on acquisition failure.
 func TestS3ElectorHooks(t *testing.T) {
 	tempDir := filepath.Join(os.TempDir(), "nstance-election-hooks-test")
 	defer func() {
@@ -1058,6 +1066,7 @@ func TestS3ElectorHooks(t *testing.T) {
 	})
 }
 
+// TestWaitForNextElection checks how the starting timestamp selects a cycle.
 func TestWaitForNextElection(t *testing.T) {
 	tempDir := filepath.Join(os.TempDir(), "s3lect-next-election-test")
 	defer func() {
@@ -1186,6 +1195,7 @@ func (s *countingStorage) waitWhileHung(ctx context.Context) error {
 	return nil
 }
 
+// Get counts every read attempt, including stalled and failed reads.
 func (s *countingStorage) Get(ctx context.Context, key string) ([]byte, string, error) {
 	s.gets.Add(1)
 	if err := s.waitWhileHung(ctx); err != nil {
@@ -1197,6 +1207,7 @@ func (s *countingStorage) Get(ctx context.Context, key string) ([]byte, string, 
 	return s.Storage.Get(ctx, key)
 }
 
+// PutIfMatch counts attempts and records when the last successful write began.
 func (s *countingStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) (err error) {
 	s.puts.Add(1)
 	start := time.Now()
@@ -1239,6 +1250,175 @@ func newCountingElector(t *testing.T, record *LeaderRecord, cfg ElectorConfig) (
 		t.Fatal(err)
 	}
 	return elector, store
+}
+
+// etagStorage adds write responses with ETags to countingStorage.
+type etagStorage struct{ *countingStorage }
+
+// PutIfMatchETag computes the same ETag as MockStorage without a second read.
+func (s etagStorage) PutIfMatchETag(ctx context.Context, key string, data []byte, etag string) (string, error) {
+	if err := s.PutIfMatch(ctx, key, data, etag); err != nil {
+		return "", err
+	}
+	return mockETag(data), nil
+}
+
+// TestRenewalETag checks that renewals reuse ETags, reread after errors and stop on conflict.
+func TestRenewalETag(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, store := newCountingElector(t, nil, ElectorConfig{})
+		e.storage = etagStorage{store}
+		cycle := func() {
+			time.Sleep(time.Second)
+			e.performElectionCycle(t.Context(), false)
+		}
+		for range 4 {
+			cycle()
+		}
+		if store.gets.Load() != 1 || store.puts.Load() != 4 || e.GetLeadershipStatus().ConsecutiveFails != 0 {
+			t.Fatalf("expected a claim and three renewals: %d reads, %d writes", store.gets.Load(), store.puts.Load())
+		}
+		store.failPuts.Store(true)
+		cycle()
+		store.failPuts.Store(false)
+		cycle()
+		cycle()
+		if store.gets.Load() != 2 || store.puts.Load() != 7 || !e.HoldsTerm(1) {
+			t.Fatal("expected one recovery read followed by chained renewals")
+		}
+		if err := store.PutIfMatch(t.Context(), "leader.json", []byte(`{"leaderID":"other","term":2}`), e.renewalRecord.Metadata.ETag); err != nil {
+			t.Fatal(err)
+		}
+		cycle()
+		if e.HoldsTerm(1) || e.IsLeader() {
+			t.Fatal("conflicting renewal retained the previous lease")
+		}
+	})
+}
+
+// TestLateRenewal checks that a reply at lease expiry can't revive the old term.
+func TestLateRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lost := 0
+		e, store := newCountingElector(t, nil, ElectorConfig{
+			OnLoseLeadership: func(context.Context) error { lost++; return nil },
+		})
+		e.performElectionCycle(t.Context(), false)
+		if !e.HoldsTerm(1) || e.HoldsTerm(2) {
+			t.Fatal("expected only term 1")
+		}
+		time.Sleep(5 * time.Second)
+		e.storage = &lateAckStorage{Storage: store, delay: 10 * time.Second}
+		e.performElectionCycle(t.Context(), false)
+		if e.IsLeader() || e.HoldsTerm(1) || lost != 1 {
+			t.Fatal("renewal acknowledged at expiry revived the lease")
+		}
+		e.storage = store
+		e.performElectionCycle(t.Context(), false)
+		if !e.HoldsTerm(2) || e.HoldsTerm(1) {
+			t.Fatal("reacquisition must start a fresh term")
+		}
+	})
+}
+
+// TestResignTo checks when the successor gets notified and when others can compete.
+func TestResignTo(t *testing.T) {
+	for _, target := range []string{"server-2", "missing", "failed-write", ""} {
+		runSynctest(t, "target="+target, func(t *testing.T) {
+			var follower *S3Elector
+			var store *countingStorage
+			var leader *S3Elector
+			lost, notified := false, 0
+			leader, store = newCountingElector(t, nil, ElectorConfig{
+				OnLoseLeadership: func(context.Context) error { lost = true; return nil },
+				OnResigned: func(id string) {
+					notified++
+					r, err := storedRecord(store)
+					if err != nil || !lost || !r.resigned() || id != target || r.Successor != id {
+						t.Errorf("notified %q before successful handoff: %+v, %v", id, r, err)
+					}
+					if id == "server-2" {
+						follower.Wake()
+					}
+				},
+			})
+			cfg := leader.GetConfig()
+			cfg.ServerID, cfg.OnResigned, cfg.OnLoseLeadership = "server-2", nil, nil
+			var err error
+			follower, err = NewS3Elector(S3ElectorOptions{Config: cfg, Storage: store})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range []*S3Elector{leader, follower} {
+				if err := e.Start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = e.Stop() })
+				synctest.Wait()
+			}
+			store.failPuts.Store(target == "failed-write")
+			leader.ResignTo(target)
+			if leader.HoldsTerm(1) {
+				t.Fatal("didn't step down synchronously")
+			}
+			synctest.Wait()
+			if target == "failed-write" || target == "" {
+				if !lost || notified != 0 {
+					t.Fatal("expected cleanup without notification")
+				}
+				if target == "" {
+					follower.Wake()
+					synctest.Wait()
+					if !follower.IsLeader() {
+						t.Fatal("ordinary resignation delayed takeover")
+					}
+				}
+				return
+			}
+			if target == "missing" {
+				follower.Wake()
+				synctest.Wait()
+				time.Sleep(7*time.Second - time.Nanosecond)
+				synctest.Wait()
+				if follower.IsLeader() {
+					t.Fatal("claimed before preference expired")
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+			}
+			r, err := storedRecord(store)
+			if notified != 1 || !follower.HoldsTerm(2) || err != nil || r.Successor != "" || r.resigned() {
+				t.Fatalf("expected takeover: %d notifications, record %+v, error %v", notified, r, err)
+			}
+		})
+	}
+}
+
+// TestHandoverGrace checks the fallback deadline on a follower whose clock runs ahead.
+func TestHandoverGrace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		record := LeaderRecord{LeaderID: "old", ResignedAt: &now, Successor: "missing"}
+		e, _ := newCountingElector(t, &record, ElectorConfig{HandoverGrace: 4 * time.Second})
+		e.skew = time.Second
+		if err := e.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = e.Stop() }()
+		synctest.Wait()
+		// The follower reaches the nine-second deadline after eight seconds.
+		time.Sleep(8*time.Second - time.Nanosecond)
+		e.Wake()
+		synctest.Wait()
+		if e.IsLeader() {
+			t.Fatal("wake bypassed handover grace")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if !e.IsLeader() {
+			t.Fatal("missed the handover deadline")
+		}
+	})
 }
 
 // TestLeaseExpiresAt checks that only successful writes extend the local
@@ -1391,12 +1571,37 @@ func TestPeerModeStableFollower(t *testing.T) {
 	}
 }
 
+// TestTakeoverDeadline checks that a follower rereads the lock as soon as takeover is safe.
+func TestTakeoverDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The next regular poll would see a 25s-old record. Takeover is safe at 23s.
+		record := LeaderRecord{LeaderID: "server-2", LeaderToken: "other", LastUpdated: time.Now().Add(-20 * time.Second)}
+		e, store := newCountingElector(t, &record, ElectorConfig{})
+		if err := e.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = e.Stop() }()
+		synctest.Wait()
+		time.Sleep(3*time.Second - time.Nanosecond)
+		synctest.Wait()
+		if store.puts.Load() != 0 {
+			t.Fatal("attempted takeover before the deadline")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if !e.IsLeader() || store.gets.Load() != 2 {
+			t.Fatal("expected a fresh read and takeover at the deadline")
+		}
+	})
+}
+
 // TestElectionLoopIntervals checks the running loop: the leader renews every
 // FrequentInterval, a follower waits InfrequentInterval, UpdateConfig
 // reschedules straight away, and failover happens within LeaderTimeout plus
 // InfrequentInterval.
 func TestElectionLoopIntervals(t *testing.T) { synctest.Test(t, testElectionLoopIntervals) }
 
+// testElectionLoopIntervals changes the polling interval, then stops renewals.
 func testElectionLoopIntervals(t *testing.T) {
 	mock, err := NewMockStorage(t.TempDir())
 	if err != nil {
@@ -1601,6 +1806,7 @@ func TestLeaseFencing(t *testing.T) {
 //  3. Calling Stop wakes anyone still waiting, with ErrStopped.
 func TestWaitForLeadership(t *testing.T) { synctest.Test(t, testWaitForLeadership) }
 
+// testWaitForLeadership exercises concurrent waiters across leadership changes and shutdown.
 func testWaitForLeadership(t *testing.T) {
 	elector, store := newCountingElector(t, nil, ElectorConfig{
 		FrequentInterval: 50 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
@@ -1670,6 +1876,7 @@ func testWaitForLeadership(t *testing.T) {
 // object storage writes) can finish, and that Stop waits for it.
 func TestStopLetsLoseHookFinish(t *testing.T) { synctest.Test(t, testStopLetsLoseHookFinish) }
 
+// testStopLetsLoseHookFinish blocks cleanup while Stop waits for it to return.
 func testStopLetsLoseHookFinish(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -1722,6 +1929,7 @@ func testStopLetsLoseHookFinish(t *testing.T) {
 // taken over.
 func TestLeaderShutdownDeadline(t *testing.T) {
 	const leaderTimeout, grace = 300 * time.Millisecond, 100 * time.Millisecond
+	// result captures the deadline, if any, seen by the shutdown hook.
 	type result struct {
 		deadline time.Time
 		ok       bool
@@ -1972,6 +2180,7 @@ type lateAckStorage struct {
 	delay time.Duration
 }
 
+// PutIfMatch delays the response without delaying the write itself.
 func (s *lateAckStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
 	err := s.Storage.PutIfMatch(ctx, key, data, etag)
 	time.Sleep(s.delay)
@@ -1983,6 +2192,7 @@ func (s *lateAckStorage) PutIfMatch(ctx context.Context, key string, data []byte
 // over, and that the next claim acknowledged in time does.
 func TestLateClaimAcknowledgement(t *testing.T) { synctest.Test(t, testLateClaimAcknowledgement) }
 
+// testLateClaimAcknowledgement compares a late claim response with a timely retry.
 func testLateClaimAcknowledgement(t *testing.T) {
 	mock, err := NewMockStorage(t.TempDir())
 	if err != nil {
@@ -2014,6 +2224,7 @@ func testLateClaimAcknowledgement(t *testing.T) {
 // once it has finished.
 func TestStartDuringStop(t *testing.T) { synctest.Test(t, testStartDuringStop) }
 
+// testStartDuringStop holds the shutdown hook open while Start and Stop race.
 func testStartDuringStop(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -2067,6 +2278,7 @@ func testStartDuringStop(t *testing.T) {
 // can be called again.
 func TestStartContextCancel(t *testing.T) { synctest.Test(t, testStartContextCancel) }
 
+// testStartContextCancel cancels a running leader and checks that it can restart.
 func testStartContextCancel(t *testing.T) {
 	var lost atomic.Int32
 	elector, store := newCountingElector(t, nil, ElectorConfig{
@@ -2110,6 +2322,7 @@ func testStartContextCancel(t *testing.T) {
 // became leader with, even after UpdateConfig removes it.
 func TestConfigOwnership(t *testing.T) { synctest.Test(t, testConfigOwnership) }
 
+// testConfigOwnership changes the caller's config and replaces hooks during a term.
 func testConfigOwnership(t *testing.T) {
 	var lost atomic.Int32
 	cfg := &ElectorConfig{
@@ -2270,12 +2483,14 @@ func (s *simStorage) delay() time.Duration {
 	return time.Duration(s.rng.IntN(20)) * time.Millisecond
 }
 
+// chance returns true with probability 1/n.
 func (s *simStorage) chance(n int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.rng.IntN(n) == 0
 }
 
+// sleepCtx simulates a delay that ends early if the caller cancels.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	select {
 	case <-time.After(d):
@@ -2285,6 +2500,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// Get simulates read failures and delays on both sides of the read.
 func (s *simStorage) Get(ctx context.Context, key string) ([]byte, string, error) {
 	if err := sleepCtx(ctx, s.delay()); err != nil {
 		return nil, "", err
@@ -2305,6 +2521,7 @@ func (s *simStorage) Get(ctx context.Context, key string) ([]byte, string, error
 	return data, etag, nil
 }
 
+// PutIfMatch simulates failures before or after a commit, even if the caller times out.
 func (s *simStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
 	if s.chance(20) {
 		_ = sleepCtx(ctx, s.delay())
@@ -2354,6 +2571,7 @@ func TestSimulatedElection(t *testing.T) {
 	}
 }
 
+// simulateElection checks leadership and hook ordering for one sequence of faults.
 func simulateElection(t *testing.T, seed uint64) {
 	const (
 		frequent = 100 * time.Millisecond
@@ -2495,6 +2713,7 @@ type brokenStorage struct {
 	ignoreIfMatch, ignoreIfNoneMatch, dropWrites bool
 }
 
+// PutIfMatch drops writes or ignores preconditions according to the fault settings.
 func (s *brokenStorage) PutIfMatch(ctx context.Context, key string, data []byte, etag string) error {
 	if s.dropWrites {
 		return nil
@@ -2506,6 +2725,18 @@ func (s *brokenStorage) PutIfMatch(ctx context.Context, key string, data []byte,
 	return s.Storage.PutIfMatch(ctx, key, data, etag)
 }
 
+// brokenETagStorage honours the legacy write conditions but not the fast path.
+type brokenETagStorage struct {
+	Storage
+	broken brokenStorage
+}
+
+// PutIfMatchETag applies the fault only to writes that request an ETag.
+func (s brokenETagStorage) PutIfMatchETag(ctx context.Context, key string, data []byte, etag string) (string, error) {
+	return "", s.broken.PutIfMatch(ctx, key, data, etag)
+}
+
+// TestCheckStorage checks that the probe catches broken conditional writes on both paths.
 func TestCheckStorage(t *testing.T) {
 	newMock := func(t *testing.T) *MockStorage {
 		mock, err := NewMockStorage(t.TempDir())
@@ -2533,6 +2764,10 @@ func TestCheckStorage(t *testing.T) {
 				store.Storage = mock
 				if err := CheckStorage(t.Context(), &store, "leader.json"); !errors.Is(err, ErrConditionalWritesUnsupported) {
 					t.Fatalf("CheckStorage returned %v, want ErrConditionalWritesUnsupported", err)
+				}
+				fast := brokenETagStorage{Storage: mock, broken: store}
+				if err := CheckStorage(t.Context(), fast, "leader.json"); !errors.Is(err, ErrConditionalWritesUnsupported) {
+					t.Fatalf("ETag write check returned %v, want ErrConditionalWritesUnsupported", err)
 				}
 			})
 		}

@@ -50,6 +50,11 @@ func NewMock() *MockStorage {
 	return storage
 }
 
+// mockETag returns the ETag MockStorage uses for the given object contents.
+func mockETag(data []byte) string {
+	return fmt.Sprintf("%x", md5.Sum(data))
+}
+
 // Get retrieves an object from mock storage
 // Returns ErrStorageNotFound if object does not exist
 func (m *MockStorage) Get(ctx context.Context, key string) ([]byte, string, error) {
@@ -65,9 +70,7 @@ func (m *MockStorage) Get(ctx context.Context, key string) ([]byte, string, erro
 		return nil, "", err
 	}
 
-	// Compute ETag as MD5 hash
-	etag := fmt.Sprintf("%x", md5.Sum(data))
-	return data, etag, nil
+	return data, mockETag(data), nil
 }
 
 // PutIfMatch stores an object only if the ETag matches (optimistic locking)
@@ -87,7 +90,7 @@ func (m *MockStorage) PutIfMatch(ctx context.Context, key string, data []byte, e
 		if err != nil {
 			return fmt.Errorf("failed to read existing file: %w", err)
 		}
-		currentETag = fmt.Sprintf("%x", md5.Sum(currentData))
+		currentETag = mockETag(currentData)
 	}
 
 	// Validate precondition
