@@ -23,7 +23,7 @@ type HealthServer struct {
 	// be reused after Shutdown
 	newServer func() *http.Server
 	server    *http.Server
-	elector   Elector
+	elector   *Elector
 	logger    *slog.Logger
 
 	mu      sync.RWMutex
@@ -34,7 +34,7 @@ type HealthServer struct {
 type HealthServerConfig struct {
 	BindAddress string
 	Certificate tls.Certificate
-	Elector     Elector
+	Elector     *Elector
 	Logger      *slog.Logger
 }
 
@@ -71,7 +71,7 @@ func NewHealthServer(config HealthServerConfig) (*HealthServer, error) {
 	}
 
 	// Register health endpoint using the reusable handler
-	healthPath := config.Elector.GetConfig().PeerHealthPath
+	healthPath := config.Elector.Config().PeerHealthPath
 	mux.HandleFunc(healthPath, NewLeadershipHandler(config.Elector, config.Logger))
 
 	hs.newServer = func() *http.Server {
@@ -137,15 +137,22 @@ func (hs *HealthServer) Stop(ctx context.Context) error {
 	return err
 }
 
+// LeadershipReporter reports this instance's leadership, for
+// NewLeadershipHandler. *Elector implements it.
+type LeadershipReporter interface {
+	IsLeader() bool
+	Status() LeadershipStatus
+}
+
 // NewLeadershipHandler creates an HTTP handler for embedding in existing servers.
 // This allows you to add the leadership health endpoint to an existing HTTP server.
 //
 // Example:
 //
 //	mux := http.NewServeMux()
-//	mux.HandleFunc(elector.GetConfig().PeerHealthPath, s3lect.NewLeadershipHandler(elector, logger))
+//	mux.HandleFunc(elector.Config().PeerHealthPath, s3lect.NewLeadershipHandler(elector, logger))
 //	server := &http.Server{Handler: mux, ...}
-func NewLeadershipHandler(elector Elector, logger *slog.Logger) http.HandlerFunc {
+func NewLeadershipHandler(elector LeadershipReporter, logger *slog.Logger) http.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -164,12 +171,7 @@ func NewLeadershipHandler(elector Elector, logger *slog.Logger) http.HandlerFunc
 		}
 
 		// Get leadership status
-		status := elector.GetLeadershipStatus()
-		if status == nil {
-			logger.Error("Failed to get leadership status")
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
+		status := elector.Status()
 
 		// Create leader record response
 		leaderRecord := LeaderRecord{

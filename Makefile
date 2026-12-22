@@ -62,9 +62,9 @@ clean: ## Remove generated local files
 
 ##@ Release
 
-tag: ## Tag a release (usage: make tag VERSION=v1.2.0)
+tag: ## Tag a release (usage: make tag VERSION=v2.1.0)
 	@if [ -z "$(VERSION)" ]; then \
-		echo "ERROR: VERSION is required. Usage: make tag VERSION=v1.2.0"; \
+		echo "ERROR: VERSION is required. Usage: make tag VERSION=v2.1.0"; \
 		exit 1; \
 	fi
 	git tag -a $(VERSION) -m "$(VERSION)"

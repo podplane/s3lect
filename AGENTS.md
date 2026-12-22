@@ -1,6 +1,6 @@
 # S3lect — Agent Guide
 
-S3lect is a Go library for leader election that uses object storage, such as S3, as the coordination mechanism. It has no binaries. Netsy and Nstance import it, and Podplane uses it through them, so any change to its public API or behaviour affects all three.
+S3lect is a Go library for leader election over a `coordination.Store` from `github.com/podplane/adapters`, such as S3 or other object storage, DynamoDB, or Firestore. Its module path is `github.com/podplane/s3lect/v2`. It has no binaries. Netsy and Nstance import it, and Podplane uses it through them, so any change to its public API or behaviour affects all three.
 
 ## Commands
 
@@ -16,12 +16,11 @@ S3lect is a Go library for leader election that uses object storage, such as S3,
 
 ```
 doc.go               # Package documentation
-elector.go           # Elector interface, ElectorConfig, LeadershipStatus
-s3lect.go            # S3Elector: election loop, leases, terms, shutdown
-storage.go           # Storage interface that callers implement
+config.go            # Config, LeadershipStatus
+elector.go           # Elector: election loop, leases, terms, shutdown
 health_server.go     # Peer health endpoint (NewHealthServer, NewLeadershipHandler)
-mock_storage.go      # File-backed Storage for tests and examples
-s3lect_test.go       # Tests, including TestSimulatedElection
+*_test.go            # Tests for the file of the same name
+simulation_test.go   # TestSimulatedElection, against storage with injected faults
 tools/go.mod         # Pinned Go tools (golangci-lint, actionlint)
 mise.toml            # Pinned non-Go tools (gh, shellcheck, zizmor)
 scripts/git-hooks/   # pre-commit and commit-msg hooks
@@ -35,7 +34,7 @@ scripts/git-hooks/   # pre-commit and commit-msg hooks
 ## Constraints
 
 - **Safety first.** Changes to the election loop, leases, terms or shutdown must keep the guarantees in the README's "Guarantees and Assumptions" section, and `TestSimulatedElection` must pass. Run it with more seeds when touching that code.
-- **No dependencies.** The main module uses only the standard library. Don't add any without explicit approval.
+- **No other dependencies.** The main module depends only on the standard library and the adapters core module (`github.com/podplane/adapters`), which itself uses only the standard library. Don't add any others, including the adapters provider modules, without explicit approval. Tests use `coordination/memory`.
 - **Go version.** `go.mod`'s `go` line is the oldest Go release still supported, or the oldest s3lect needs if that's newer. Its `toolchain` line is the newest release. Don't use language or library features newer than the `go` line; CI tests on it.
 - **Tests.** Use the standard `testing` package and hand-written fakes, no mock libraries. Put timing-dependent tests in `synctest` bubbles (`runSynctest` or `synctest.Test`) so they don't depend on machine load. Tests that use real network servers can't use `synctest`.
 - **Versioning.** Releases follow semantic versioning, so breaking changes to the public API need a new major version.
