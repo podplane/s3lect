@@ -69,9 +69,32 @@ func TestValidate(t *testing.T) {
 	if config.FrequentInterval != 0 || config.LeaderTimeout != 0 || config.PeerHealthPath != "" {
 		t.Errorf("Validate changed the config: %+v", config)
 	}
+	config.StoreTimeout = -time.Second
+	if err := config.Validate(); err == nil {
+		t.Error("accepted negative store timeout")
+	}
+	config.StoreTimeout = 0
 	config.HandoverGrace = -time.Second
 	if err := config.Validate(); err == nil {
 		t.Error("accepted negative handover grace")
+	}
+
+	// Compare the effective timeout and interval, including defaults.
+	for _, tc := range []struct {
+		store, frequent time.Duration
+		valid           bool
+	}{
+		{time.Second - time.Nanosecond, time.Second, true},
+		{time.Second, time.Second, false},
+		{time.Second + time.Nanosecond, time.Second, false},
+		{0, 2 * time.Second, false},
+		{0, time.Second, false},
+		{5 * time.Second, 0, false},
+	} {
+		cfg := Config{LockfileKey: "leader.json", ServerID: "test", StoreTimeout: tc.store, FrequentInterval: tc.frequent}
+		if err := cfg.Validate(); (err == nil) != tc.valid {
+			t.Errorf("StoreTimeout %s, FrequentInterval %s: got %v, want valid %v", tc.store, tc.frequent, err, tc.valid)
+		}
 	}
 
 	// Interval invariants. The defaults (5s, 30s, 15s) are valid even
@@ -115,7 +138,7 @@ func TestConfigDefaults(t *testing.T) {
 	check := func(when string, got *Config, wantTimeout time.Duration) {
 		t.Helper()
 		if got.FrequentInterval != 5*time.Second || got.InfrequentInterval != 30*time.Second ||
-			got.LeaderTimeout != wantTimeout || got.LeaderShutdownGrace != wantTimeout/5 ||
+			got.StoreTimeout != 2*time.Second || got.LeaderTimeout != wantTimeout || got.LeaderShutdownGrace != wantTimeout/5 ||
 			got.PeerTimeout != 3*time.Second || got.HandoverGrace != 2*time.Second || got.PeerHealthPath != "/health" {
 			t.Errorf("%s: Config returned %+v, want defaults in the zero fields", when, got)
 		}

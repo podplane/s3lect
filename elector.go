@@ -532,21 +532,17 @@ func (e *Elector) performElectionCycle(ctx context.Context, stable bool) bool {
 	e.mu.RUnlock()
 	lockKey := cfg.LockfileKey
 
-	// Give up on a leader's storage calls once its lease runs out, so a hung
-	// call can't keep us from stepping down. Other instances give up
-	// after LeaderTimeout, so a hung call can't stop them
-	// taking over, and a claim acknowledged later than that couldn't lead
-	// anyway.
-	storageDeadline := time.Now().Add(cfg.LeaderTimeout)
+	// A leader's reads, writes and retries must all stop at lease expiry.
+	storageCtx := ctx
 	if isLeader {
 		if !time.Now().Before(leaseExpires) {
 			e.stepDownIfLeaseExpired(ctx)
 			return false
 		}
-		storageDeadline = leaseExpires
+		var cancel context.CancelFunc
+		storageCtx, cancel = context.WithDeadline(ctx, leaseExpires)
+		defer cancel()
 	}
-	storageCtx, cancel := context.WithDeadline(ctx, storageDeadline)
-	defer cancel()
 
 	e.logger.Debug("Performing election cycle", "lockfileKey", lockKey, "isLeader", isLeader, "stable", stable)
 
@@ -576,11 +572,11 @@ func (e *Elector) performElectionCycle(ctx context.Context, stable bool) bool {
 			// Peer check failed, fall back to storage
 			e.logger.Debug("Peer health check failed, falling back to storage", "error", peerErr)
 			peerFailed = true
-			leaderRecord, err = e.readLeaderRecord(storageCtx, lockKey)
+			leaderRecord, err = e.readLeaderRecord(storageCtx, cfg)
 		}
 	} else {
 		// Leaders, transitions, non-peer mode, or no cached address - read storage
-		leaderRecord, err = e.readLeaderRecord(storageCtx, lockKey)
+		leaderRecord, err = e.readLeaderRecord(storageCtx, cfg)
 	}
 
 	if err != nil {
@@ -730,9 +726,9 @@ func (e *Elector) performElectionCycle(ctx context.Context, stable bool) bool {
 	// Successfully claimed the record.
 	e.mu.Lock()
 	e.setLease(cfg, written)
-	// Don't start leading if Stop has started or the acknowledgement
-	// came after our lease ran out.
-	becameLeader := ctx.Err() == nil && time.Now().Before(e.leaseExpires)
+	// Check the write deadline under the lock too: even a successful claim
+	// must leave time for OnAcquireLeadership before the lease expires.
+	becameLeader := ctx.Err() == nil && time.Now().Before(written.Add(cfg.FrequentInterval))
 	if becameLeader {
 		e.isLeader = true
 		e.lastElectionTime = now
@@ -778,9 +774,29 @@ func (e *Elector) performElectionCycle(ctx context.Context, stable bool) bool {
 	return false
 }
 
-// readLeaderRecord reads the current leader record from storage
-func (e *Elector) readLeaderRecord(ctx context.Context, key string) (*LeaderRecord, error) {
-	stored, err := e.store.Get(ctx, key)
+// retryStoreCall excludes definitive outcomes and caller cancellation.
+// A request timeout can be retried while the overall budget lasts.
+func retryStoreCall(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) &&
+		!errors.Is(err, coordination.ErrNotFound) && !errors.Is(err, coordination.ErrPreconditionFailed) &&
+		!errors.Is(err, coordination.ErrInvalidKey) && !errors.Is(err, coordination.ErrInvalidValue)
+}
+
+// getRecord makes one request. A confirmation read never retries.
+func (e *Elector) getRecord(ctx context.Context, cfg *Config) (coordination.Record, error) {
+	ctx, cancel := context.WithTimeout(ctx, cfg.StoreTimeout)
+	defer cancel()
+	return e.store.Get(ctx, cfg.LockfileKey)
+}
+
+// readLeaderRecord reads the current leader record from storage.
+func (e *Elector) readLeaderRecord(ctx context.Context, cfg *Config) (*LeaderRecord, error) {
+	ctx, cancel := context.WithTimeout(ctx, cfg.FrequentInterval)
+	defer cancel()
+	stored, err := e.getRecord(ctx, cfg)
+	if retryStoreCall(ctx, err) {
+		stored, err = e.getRecord(ctx, cfg)
+	}
 	if errors.Is(err, coordination.ErrNotFound) {
 		return nil, nil // No leader record exists yet
 	} else if err != nil {
@@ -794,6 +810,31 @@ func (e *Elector) readLeaderRecord(ctx context.Context, key string) (*LeaderReco
 	record.Version = stored.Version
 
 	return &record, nil
+}
+
+// putLeaderRecord retries the same bytes and condition once. A conflict on
+// retry may mean the first write committed but its response was lost. Only
+// the exact record confirms success and supplies a version we can renew.
+func (e *Elector) putLeaderRecord(ctx context.Context, cfg *Config, data []byte, opts coordination.PutOptions) (coordination.RecordInfo, error) {
+	put := func() (coordination.RecordInfo, error) {
+		attempt, cancel := context.WithTimeout(ctx, cfg.StoreTimeout)
+		defer cancel()
+		return e.store.Put(attempt, cfg.LockfileKey, data, opts)
+	}
+	info, err := put()
+	if !retryStoreCall(ctx, err) {
+		return info, err
+	}
+	info, err = put()
+	if !errors.Is(err, coordination.ErrPreconditionFailed) || ctx.Err() != nil {
+		return info, err
+	}
+	stored, readErr := e.getRecord(ctx, cfg)
+	if readErr != nil || !bytes.Equal(stored.Value, data) {
+		// Preserve the conflict so a leader steps down even if the read failed.
+		return coordination.RecordInfo{}, err
+	}
+	return coordination.RecordInfo{Key: cfg.LockfileKey, Version: stored.Version}, nil
 }
 
 // updateLeaderRecord writes the leader record with the given term, under
@@ -814,10 +855,15 @@ func (e *Elector) updateLeaderRecord(ctx context.Context, cfg *Config, opts coor
 		return time.Time{}, fmt.Errorf("failed to marshal leader record: %w", err)
 	}
 
-	// Every record has a new LastUpdated, so every write makes a new version
-	info, err := e.store.Put(ctx, cfg.LockfileKey, data, opts)
+	deadline := started.Add(cfg.FrequentInterval)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	info, err := e.putLeaderRecord(ctx, cfg, data, opts)
 	if err != nil {
 		return time.Time{}, err
+	}
+	if !time.Now().Before(deadline) {
+		return time.Time{}, context.DeadlineExceeded
 	}
 	record.Version = info.Version
 	e.renewalRecord = record
@@ -914,8 +960,6 @@ func (e *Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	successor := e.successor
 	e.successor = ""
 	e.mu.Unlock()
-	lockKey := cfg.LockfileKey
-
 	// Call OnLoseLeadership hook first
 	if wasLeader {
 		e.runOnLoseLeadership(ctx, true)
@@ -929,7 +973,7 @@ func (e *Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 	defer cancel()
 
 	// Read current record to get its version
-	record, err := e.readLeaderRecord(ctx, lockKey)
+	record, err := e.readLeaderRecord(ctx, cfg)
 	if err != nil {
 		e.logger.Warn("Failed to read leader record during resignation", "error", err)
 		return
@@ -952,7 +996,7 @@ func (e *Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 		e.logger.Warn("Failed to marshal resignation record", "error", err)
 		return
 	}
-	if _, err := e.store.Put(ctx, lockKey, data, coordination.PutOptions{IfMatch: record.Version}); err != nil {
+	if _, err := e.putLeaderRecord(ctx, cfg, data, coordination.PutOptions{IfMatch: record.Version}); err != nil {
 		e.logger.Warn("Failed to update leader record during resignation", "error", err)
 	} else {
 		e.logger.Info("Successfully resigned from leadership")

@@ -163,6 +163,7 @@ func simulateElection(t *testing.T, seed uint64) {
 	for i := range electors {
 		cfg := &Config{
 			LockfileKey: "leader.json", ServerID: fmt.Sprintf("server-%d", i),
+			StoreTimeout:     40 * time.Millisecond,
 			FrequentInterval: frequent, InfrequentInterval: 2 * frequent, LeaderTimeout: timeout, LeaderShutdownGrace: grace,
 			OnAcquireLeadership: func(ctx context.Context) error {
 				term, _ := LeaderTerm(ctx)

@@ -58,6 +58,10 @@ type Config struct {
 	// error (default: 5s). Must be less than LeaderTimeout.
 	FrequentInterval time.Duration
 
+	// StoreTimeout limits each store request (default: 2s). It must be
+	// less than FrequentInterval so a timeout leaves room for a retry.
+	StoreTimeout time.Duration
+
 	// InfrequentInterval is how often a follower reads storage once it has
 	// found an active leader (default: 30s). Must be at least
 	// FrequentInterval. A follower can take up to LeaderTimeout +
@@ -105,10 +109,10 @@ type Config struct {
 	// This is useful for critical operations like attaching network interfaces.
 	// Returning an error is the same as calling Resign: OnLoseLeadership
 	// runs, the record is marked resigned, and this instance waits before
-	// claiming leadership again. The record isn't
-	// renewed while the hook runs, so it must return well within
-	// LeaderTimeout; if it doesn't, the lease runs out and leadership is lost
-	// once it returns. ctx lasts until Stop, so it can be the parent of
+	// claiming leadership again. The record isn't renewed while the hook
+	// runs, so it must return well within LeaderTimeout - FrequentInterval
+	// (10s by default). If the lease expires, the elector steps down when
+	// the hook returns. ctx lasts until Stop, so it can be the parent of
 	// leader-only work, which OnLoseLeadership should then stop. The hook
 	// should return promptly once ctx is cancelled, because Stop cancels it
 	// and waits for it to return. LeaderTerm(ctx) returns the term to fence
@@ -141,9 +145,12 @@ func (c Config) Validate() error {
 	if c.PeerMode && c.ServerAddr == "" {
 		return fmt.Errorf("server address is required in peer mode")
 	}
-	if c.FrequentInterval < 0 || c.InfrequentInterval < 0 || c.LeaderTimeout < 0 ||
+	if c.FrequentInterval < 0 || c.InfrequentInterval < 0 || c.LeaderTimeout < 0 || c.StoreTimeout < 0 ||
 		c.PeerTimeout < 0 || c.LeaderShutdownGrace < 0 || c.HandoverGrace < 0 {
 		return fmt.Errorf("intervals and timeouts must be positive")
+	}
+	if c.StoreTimeout >= c.FrequentInterval {
+		return fmt.Errorf("store timeout (%s) must be less than frequent interval (%s)", c.StoreTimeout, c.FrequentInterval)
 	}
 	if c.FrequentInterval >= c.LeaderTimeout {
 		return fmt.Errorf("frequent interval (%s) must be less than leader timeout (%s)", c.FrequentInterval, c.LeaderTimeout)
@@ -160,6 +167,9 @@ func (c Config) Validate() error {
 func (c Config) withDefaults() Config {
 	if c.FrequentInterval == 0 {
 		c.FrequentInterval = 5 * time.Second
+	}
+	if c.StoreTimeout == 0 {
+		c.StoreTimeout = 2 * time.Second
 	}
 	if c.InfrequentInterval == 0 {
 		c.InfrequentInterval = 30 * time.Second

@@ -26,6 +26,7 @@ Leader-only work (from the start of `OnAcquireLeadership` to the end of `OnLoseL
 
 - clocks are within 2 seconds of each other (see [Clock Synchronization](#clock-synchronization))
 - every instance uses the same `FrequentInterval`, `LeaderTimeout` and `LeaderShutdownGrace` settings
+- `OnAcquireLeadership` finishes well within `LeaderTimeout - FrequentInterval` (10 seconds by default)
 - `OnLoseLeadership` finishes within `LeaderShutdownGrace`
 - your store applies `Put`'s conditions atomically, and returns promptly when `ctx` is cancelled (run `coordination.Check` to confirm it applies them at all; see [Store](#store))
 
@@ -47,11 +48,11 @@ A process can still pause after checking `IsLeader()` and write once another ins
 
 3. **Attempting to become leader**:
    - Write a new leader record with a conditional write (using the version from point 2 above), exit attempt on failure
-   - On success, lead straight away: `IsLeader()` returns true and `OnAcquireLeadership` runs
+   - If the claim is confirmed before its write deadline, `IsLeader()` returns true and `OnAcquireLeadership` runs. A late acknowledgement never starts leader-only work
 
 4. **Remaining a leader**: 
    - Leaders update their timestamp in the store every (configurable) interval, conditional on the version their last write returned, so they don't read the record first
-   - If a renewal's condition fails, including S3's 409 `ConditionalRequestConflict`, another write may have won, so the leader steps down straight away
+   - If a renewal's condition fails, including S3's 409 `ConditionalRequestConflict`, the leader steps down straight away unless a retry confirms its own earlier write (see [Resilience and Retry Logic](#resilience-and-retry-logic))
    - If updates keep failing, the leader stops leading once `LeaderTimeout` has passed since its last successful update: `IsLeader()` returns false and `OnLoseLeadership` runs, with `LeaderShutdownGrace` to shut down leader-only work before anyone can take over (see [Clock Synchronization](#clock-synchronization))
 
 5. **Stopping**: `Stop()` steps down straight away (`IsLeader()` returns false), waits for any in-progress check to finish, runs `OnLoseLeadership` to completion, then resigns so another instance can take over without waiting for the timeout. Cancelling the context passed to `Start()` shuts down the same way, stepping down once any in-progress check has returned. `Start()` returns an error until shutdown has finished.
@@ -131,9 +132,9 @@ Peer health checks retry automatically:
 
 Each attempt can take up to `PeerTimeout`, so a leader that hangs instead of refusing connections can delay a check by about 10 seconds with the defaults.
 
-Store calls aren't retried within a cycle; a failed call switches to the frequent interval, so the next attempt comes one `FrequentInterval` later.
+Each store request gets up to `StoreTimeout` (2 seconds by default). After a transient failure, s3lect retries a read or write once immediately if time remains. A read and its retry share one `FrequentInterval`. A write gets its own `FrequentInterval` for both attempts and any confirmation read. Renewals also stop at the current lease expiry. During resignation, the read and write share one `FrequentInterval` after cleanup.
 
-This provides resilience against transient network issues while maintaining responsive failover timing.
+The write retry uses the original bytes and condition. If only the retry fails its condition, the first write may have committed despite the error. S3lect reads the record once and accepts it only if the bytes match exactly. The lease still starts at the first write attempt. A condition failure on the first attempt never triggers a retry or confirmation read.
 
 ## Configuration
 
@@ -144,6 +145,7 @@ S3lect is configured through the `Config` structure:
 - **ServerTokenPath**: File holding a token that identifies this instance in the leader record, created with a random token if missing, along with any missing parent directories. It stops another instance given the same `ServerID` by mistake from taking over its record, and lets this instance reclaim its own record straight away after a restart. Keep it on storage only this instance uses, such as a Kubernetes `emptyDir`; it can also point at a file like `/proc/sys/kernel/random/boot_id`, but if you run multiple instances on the same host they will share a token and a duplicate `ServerID` on that host goes undetected. If unset, each elector uses a random token, and a restarted instance waits for its old record to time out
 - **ServerAddr** (required in peer mode): Network address for peer communication (e.g., "10.0.1.42:8443"). `EnablePeerMode()` returns an error if it isn't set
 - **FrequentInterval**: Leader renewal interval, and follower polling interval during transitions (default: 5s). Must be less than LeaderTimeout
+- **StoreTimeout**: Maximum time per store request (default: 2s). Must be less than `FrequentInterval` to leave time for a retry. If `FrequentInterval` is 2s or less, set a shorter `StoreTimeout` explicitly
 - **InfrequentInterval**: Follower storage polling interval once a leader is established, when peer mode is off (default: 30s). Must be at least FrequentInterval
 - **LeaderTimeout**: How long a leader can go without renewing its record before it stops leading (default: 15s). Others take over `LeaderShutdownGrace + FrequentInterval` after that
 - **LeaderShutdownGrace**: Time a leader gets after `LeaderTimeout` to shut down leader-only work before another instance can take over; set it above your slowest shutdown (default: `LeaderTimeout / 5`, 3s). `Stop()` gives it at least this long too, and never cuts the shutdown short
@@ -181,7 +183,7 @@ Some S3-compatible stores ignore `If-Match` or `If-None-Match`, which would let 
 
 ### Leadership Callbacks
 
-- **OnAcquireLeadership** runs after becoming leader. Returning an error is the same as calling `Resign()`, including running `OnLoseLeadership`, so don't clean up separately. The record isn't renewed while it runs, so it must return well within `LeaderTimeout`; otherwise leadership is lost once it returns. Its `ctx` lasts until `Stop()`, so it can be the parent of leader-only work.
+- **OnAcquireLeadership** runs after becoming leader. Returning an error is the same as calling `Resign()`, including running `OnLoseLeadership`, so don't clean up separately. The claim can consume up to `FrequentInterval` of the lease, and the record isn't renewed while the hook runs. Return well within `LeaderTimeout - FrequentInterval` (10 seconds by default). Its `ctx` lasts until `Stop()`, so it can be the parent of leader-only work.
 - **OnLoseLeadership** runs after losing leadership, always after `OnAcquireLeadership` has returned. It should shut down leader-only work. Its `ctx` is never cancelled, so the shutdown, such as flushing writes, can finish, even during `Stop()`. When renewals fail, it has `LeaderShutdownGrace` before another instance can take over. `s3lect.LeaderShutdownDeadline(ctx)` returns that time, so the hook can decide what to do with work that won't finish by then, such as abandoning a flush. The same applies during `Stop()`: the record isn't renewed while the hook runs, so another instance may take over after that deadline. s3lect never stops a hook that overruns, so a shutdown that may outlast it needs its own fencing (see [Fencing Leader-Only Work](#fencing-leader-only-work)).
 
 `OnAcquireLeadership` should return promptly when its `ctx` is cancelled, as `Stop()` waits for it. Callbacks can call `Resign()`, but not `Stop()`, which would hang; use `go elector.Stop()` instead.
@@ -224,7 +226,7 @@ The default `FrequentInterval` of 5 seconds is 2.5 times that worst case. If you
 
 ## Operational Characteristics
 
-- **Crash failover**: With the defaults and prompt responses, expect about 23 seconds from the last renewal in peer mode (`LeaderTimeout + LeaderShutdownGrace + FrequentInterval`) and 23–45 seconds without it. A stalled peer check can add up to `3 × PeerTimeout + 1.1s`, and a stalled storage call up to `LeaderTimeout`.
+- **Crash failover**: With the defaults and prompt responses, expect about 23 seconds from the last renewal in peer mode (`LeaderTimeout + LeaderShutdownGrace + FrequentInterval`) and 23–45 seconds without it. A stalled peer check can add up to `3 × PeerTimeout + 1.1s`. Each storage read or write, including retries, can take up to `FrequentInterval`.
 - **Resignation**: A follower can take over at its next check unless another server still has [first preference](#core-algorithm).
 - **Scalability**: Follower count doesn't significantly impact the leader's store operations in peer mode
 - **Dependencies**: Only requires a coordination store, standard HTTP client, and synchronized clocks (see [Clock Synchronization](#clock-synchronization))

@@ -68,7 +68,7 @@ func (s *resignationStorage) Put(ctx context.Context, key string, data []byte, o
 // itself isn't cancelled, storage calls get a fresh timeout, and we still
 // never overwrite a record owned by another server.
 func TestResignationAfterHookCancellation(t *testing.T) {
-	const interval = 2 * time.Second
+	const storeTimeout = time.Second
 	for _, scenario := range []string{"owned", "different owner", "same ID, other instance", "concurrent takeover"} {
 		t.Run(scenario, func(t *testing.T) {
 			store := memory.New()
@@ -108,15 +108,16 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 						t.Fatalf("storage inherited canceled hook context: %v", err)
 					}
 					deadline, ok := ctx.Deadline()
-					if !ok || deadline.Before(hookFinished.Add(interval)) || deadline.After(time.Now().Add(interval)) {
-						t.Fatalf("expected a full %s storage budget after cleanup, got deadline %v", interval, deadline)
+					if !ok || deadline.Before(hookFinished.Add(storeTimeout)) || deadline.After(time.Now().Add(storeTimeout)) {
+						t.Fatalf("expected a full %s storage budget after cleanup, got deadline %v", storeTimeout, deadline)
 					}
 					storageCtx = ctx
 				},
 				beforePut: func(ctx context.Context, version coordination.Version) {
 					puts++
-					if ctx != storageCtx || ctx.Err() != nil {
-						t.Fatal("write did not share the live storage budget")
+					readDeadline, _ := storageCtx.Deadline()
+					if deadline, ok := ctx.Deadline(); !ok || deadline.Before(readDeadline) || deadline.After(time.Now().Add(storeTimeout)) || ctx.Err() != nil {
+						t.Fatal("write did not get a live store timeout")
 					}
 					if version != originalVersion {
 						t.Fatalf("write lost the read version: got %q, want %q", version, originalVersion)
@@ -137,7 +138,7 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 				Store: observed,
 				Config: &Config{
 					LockfileKey: key, ServerID: "server-1", ServerAddr: "localhost:8443",
-					FrequentInterval: interval, ServerTokenPath: tokenPath,
+					StoreTimeout: storeTimeout, ServerTokenPath: tokenPath,
 					OnLoseLeadership: func(ctx context.Context) error {
 						cancel()
 						if ctx.Err() != nil {
@@ -227,6 +228,7 @@ func TestTakeoverWait(t *testing.T) {
 		runSynctest(t, tc.name, func(t *testing.T) {
 			acquired := 0
 			elector, store := newCountingElector(t, tc.record(time.Now()), Config{
+				StoreTimeout:     40 * time.Millisecond,
 				FrequentInterval: interval, LeaderTimeout: timeout, LeaderShutdownGrace: grace, ServerTokenPath: writeTokenFile(t, "token-1"),
 				OnAcquireLeadership: func(context.Context) error { acquired++; return nil },
 			})
@@ -328,6 +330,7 @@ func testStopWaitsForElectionCycle(t *testing.T) {
 		Config: &Config{
 			LockfileKey: key, ServerID: "server-1", ServerAddr: "localhost:8443",
 			FrequentInterval: 20 * time.Millisecond,
+			StoreTimeout:     8 * time.Millisecond,
 		},
 	})
 	if err != nil {
@@ -414,6 +417,7 @@ func testStopDuringAcquireHook(t *testing.T, returnCtxErr bool) {
 		Config: &Config{
 			LockfileKey: key, ServerID: "server-1", ServerAddr: "localhost:8443",
 			FrequentInterval: 20 * time.Millisecond,
+			StoreTimeout:     8 * time.Millisecond,
 			// This hook ignores cancellation, so the test controls when it returns.
 			OnAcquireLeadership: func(ctx context.Context) error {
 				close(entered)
@@ -503,6 +507,7 @@ func TestElector(t *testing.T) {
 			ServerID:         "instance-1",
 			ServerAddr:       "test-instance-1:8443",
 			FrequentInterval: 100 * time.Millisecond,
+			StoreTimeout:     40 * time.Millisecond,
 		}
 
 		elector, err := New(Options{
@@ -559,6 +564,7 @@ func TestElector(t *testing.T) {
 			ServerID:         "instance-1",
 			ServerAddr:       "test-instance-1:8443",
 			FrequentInterval: 50 * time.Millisecond,
+			StoreTimeout:     20 * time.Millisecond,
 		}
 
 		config2 := &Config{
@@ -566,6 +572,7 @@ func TestElector(t *testing.T) {
 			ServerID:         "instance-2",
 			ServerAddr:       "test-instance-2:8443",
 			FrequentInterval: 50 * time.Millisecond,
+			StoreTimeout:     20 * time.Millisecond,
 		}
 
 		elector1, err := New(Options{
@@ -643,6 +650,7 @@ func TestElector(t *testing.T) {
 			ServerID:         "instance-1",
 			ServerAddr:       "test-instance-1:8443",
 			FrequentInterval: 100 * time.Millisecond,
+			StoreTimeout:     40 * time.Millisecond,
 			LeaderTimeout:    300 * time.Millisecond,
 		}
 
@@ -651,6 +659,7 @@ func TestElector(t *testing.T) {
 			ServerID:           "instance-2",
 			ServerAddr:         "test-instance-2:8443",
 			FrequentInterval:   100 * time.Millisecond,
+			StoreTimeout:       40 * time.Millisecond,
 			InfrequentInterval: 400 * time.Millisecond,
 			LeaderTimeout:      300 * time.Millisecond,
 		}
@@ -742,6 +751,7 @@ func TestElector(t *testing.T) {
 			ServerID:         "race-instance",
 			ServerAddr:       "race-host:8443",
 			FrequentInterval: 100 * time.Millisecond,
+			StoreTimeout:     40 * time.Millisecond,
 		}
 
 		elector, err := New(Options{
@@ -815,6 +825,7 @@ func TestElectorHooks(t *testing.T) {
 			ServerID:         "hooks-instance-1",
 			ServerAddr:       "test-hooks:8443",
 			FrequentInterval: 100 * time.Millisecond,
+			StoreTimeout:     40 * time.Millisecond,
 			OnAcquireLeadership: func(ctx context.Context) error {
 				acquireCalled <- true
 				return nil
@@ -860,6 +871,7 @@ func TestElectorHooks(t *testing.T) {
 			ServerID:         "hooks-instance-2",
 			ServerAddr:       "test-hooks-2:8443",
 			FrequentInterval: 100 * time.Millisecond,
+			StoreTimeout:     40 * time.Millisecond,
 			OnAcquireLeadership: func(ctx context.Context) error {
 				return context.Canceled
 			},
@@ -902,6 +914,7 @@ func TestElectorHooks(t *testing.T) {
 			ServerID:         "hooks-instance-3a",
 			ServerAddr:       "test-hooks-3a:8443",
 			FrequentInterval: 50 * time.Millisecond,
+			StoreTimeout:     20 * time.Millisecond,
 			LeaderTimeout:    200 * time.Millisecond,
 			OnLoseLeadership: func(ctx context.Context) error {
 				loseCalled <- true
@@ -914,6 +927,7 @@ func TestElectorHooks(t *testing.T) {
 			ServerID:         "hooks-instance-3b",
 			ServerAddr:       "test-hooks-3b:8443",
 			FrequentInterval: 50 * time.Millisecond,
+			StoreTimeout:     20 * time.Millisecond,
 			LeaderTimeout:    200 * time.Millisecond,
 		}
 
@@ -981,6 +995,7 @@ func TestWaitForNextElection(t *testing.T) {
 			ServerID:         "instance-1",
 			ServerAddr:       "test-instance-1:8443",
 			FrequentInterval: 100 * time.Millisecond,
+			StoreTimeout:     40 * time.Millisecond,
 		}
 
 		elector, err := New(Options{
@@ -1020,6 +1035,7 @@ func TestWaitForNextElection(t *testing.T) {
 			ServerID:         "instance-2",
 			ServerAddr:       "test-instance-2:8443",
 			FrequentInterval: 100 * time.Millisecond,
+			StoreTimeout:     40 * time.Millisecond,
 		}
 
 		elector, err := New(Options{
@@ -1178,17 +1194,154 @@ func TestRenewalVersion(t *testing.T) {
 		store.failPuts.Store(false)
 		cycle()
 		cycle()
-		if store.gets.Load() != 2 || store.puts.Load() != 7 || !e.HoldsTerm(1) {
+		if store.gets.Load() != 2 || store.puts.Load() != 8 || !e.HoldsTerm(1) {
 			t.Fatal("expected one recovery read followed by chained renewals")
 		}
 		if _, err := store.Put(t.Context(), "leader.json", []byte(`{"leaderID":"other","term":2}`), coordination.PutOptions{IfMatch: e.renewalRecord.Version}); err != nil {
 			t.Fatal(err)
 		}
 		cycle()
+		if store.gets.Load() != 2 || store.puts.Load() != 10 {
+			t.Fatal("a first-attempt conflict must not retry or read back")
+		}
 		if e.HoldsTerm(1) || e.IsLeader() {
 			t.Fatal("conflicting renewal retained the previous lease")
 		}
 	})
+}
+
+// timeoutStore loses the first write response, optionally after committing.
+type timeoutStore struct {
+	coordination.Store
+	commit, conflict, stallRead bool
+	puts, gets                  int
+	firstData                   string
+	firstOpts                   coordination.PutOptions
+}
+
+// Put times out the first attempt and checks that the retry preserves
+// the original bytes and write condition.
+func (s *timeoutStore) Put(ctx context.Context, key string, data []byte, opts coordination.PutOptions) (coordination.RecordInfo, error) {
+	s.puts++
+	if s.puts == 1 {
+		s.firstData, s.firstOpts = string(data), opts
+		if s.commit {
+			if s.conflict {
+				data = []byte(`{"leaderID":"other","term":2}`)
+			}
+			if _, err := s.Store.Put(ctx, key, data, opts); err != nil {
+				return coordination.RecordInfo{}, err
+			}
+		}
+		<-ctx.Done()
+		return coordination.RecordInfo{}, ctx.Err()
+	}
+	if s.puts == 2 && (s.firstData != string(data) || s.firstOpts != opts) {
+		return coordination.RecordInfo{}, errors.New("retry changed the record or condition")
+	}
+	if s.stallRead {
+		time.Sleep(1900 * time.Millisecond)
+	}
+	return s.Store.Put(ctx, key, data, opts)
+}
+
+// Get counts reads and can stall the confirmation read until its deadline.
+func (s *timeoutStore) Get(ctx context.Context, key string) (coordination.Record, error) {
+	s.gets++
+	if s.stallRead && s.puts == 2 {
+		<-ctx.Done()
+		return coordination.Record{}, ctx.Err()
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// TestStoreTimeout checks that each attempt gets a fresh timeout and that
+// a renewal retry stops when the current lease expires.
+func TestStoreTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e, store := newCountingElector(t, nil, Config{StoreTimeout: 750 * time.Millisecond})
+		store.hang.Store(true)
+		start := time.Now()
+		e.performElectionCycle(t.Context(), false)
+		if store.gets.Load() != 2 || time.Since(start) != 1500*time.Millisecond || store.puts.Load() != 0 {
+			t.Fatal("expected two separately timed reads and no claim")
+		}
+		store.hang.Store(false)
+		e.performElectionCycle(t.Context(), false)
+		if !e.HoldsTerm(1) {
+			t.Fatal("failed to acquire after reads recovered")
+		}
+		time.Sleep(14 * time.Second)
+		store.hang.Store(true)
+		start = time.Now()
+		e.performElectionCycle(t.Context(), false)
+		if store.puts.Load() != 3 || time.Since(start) != time.Second || e.IsLeader() {
+			t.Fatal("renewal retry must end at the old lease expiry")
+		}
+	})
+}
+
+// TestClaimLostResponse checks that confirming a claim after a lost response
+// triggers acquisition once without extending the lease.
+func TestClaimLostResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		acquired := 0
+		e, store := newCountingElector(t, nil, Config{
+			OnAcquireLeadership: func(context.Context) error { acquired++; return nil },
+		})
+		s := &timeoutStore{Store: store, commit: true}
+		e.store = s
+		start := time.Now()
+		e.performElectionCycle(t.Context(), false)
+		if s.gets != 2 || s.puts != 2 || !s.firstOpts.IfNotExist || !e.HoldsTerm(1) || acquired != 1 {
+			t.Fatal("expected one acquisition after confirming the original create")
+		}
+		if !e.Status().LeaseExpiresAt.Equal(start.Add(15 * time.Second)) {
+			t.Fatal("confirmation extended the original lease")
+		}
+	})
+}
+
+// TestWriteRetry checks when a renewal needs a confirmation read and that
+// the leader steps down if it can't confirm a conflicting retry in time.
+func TestWriteRetry(t *testing.T) {
+	for _, scenario := range []string{"before commit", "lost response", "competing write", "stalled recovery"} {
+		runSynctest(t, scenario, func(t *testing.T) {
+			e, store := newCountingElector(t, nil, Config{})
+			e.performElectionCycle(t.Context(), false)
+			time.Sleep(5 * time.Second)
+			s := &timeoutStore{
+				Store: store, commit: scenario != "before commit",
+				conflict: scenario == "competing write", stallRead: scenario == "stalled recovery",
+			}
+			e.store = s
+			start := time.Now()
+			e.performElectionCycle(t.Context(), false)
+			wantGets, elapsed := 1, 2*time.Second
+			if !s.commit {
+				wantGets = 0
+			}
+			if s.stallRead {
+				elapsed = 5 * time.Second
+			}
+			if s.puts != 2 || s.gets != wantGets || time.Since(start) != elapsed {
+				t.Fatalf("got %d puts, %d gets in %v, want 2 puts, %d gets in %v", s.puts, s.gets, time.Since(start), wantGets, elapsed)
+			}
+			if s.conflict || s.stallRead {
+				if e.IsLeader() {
+					t.Fatal("unconfirmed conflict retained leadership")
+				}
+				return
+			}
+			if !e.HoldsTerm(1) || !e.Status().LeaseExpiresAt.Equal(start.Add(15*time.Second)) {
+				t.Fatal("retry lost leadership or moved the lease start")
+			}
+			e.performElectionCycle(t.Context(), false)
+			if !e.HoldsTerm(1) || s.gets != wantGets || s.puts != 3 {
+				t.Fatal("did not reuse confirmed version")
+			}
+		})
+	}
 }
 
 // conflictBucket fails conditional writes with S3's 409
@@ -1434,15 +1587,17 @@ func TestElectionCycleStability(t *testing.T) {
 		}
 	})
 
-	runSynctest(t, "hung read gives up after LeaderTimeout", func(t *testing.T) {
-		elector, store := newCountingElector(t, otherLeader(0), Config{FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 100 * time.Millisecond})
+	runSynctest(t, "hung read gives up after FrequentInterval", func(t *testing.T) {
+		elector, store := newCountingElector(t, otherLeader(0), Config{
+			FrequentInterval: 20 * time.Millisecond, StoreTimeout: 15 * time.Millisecond, LeaderTimeout: 100 * time.Millisecond,
+		})
 		store.hang.Store(true)
 		start := time.Now()
 		if elector.performElectionCycle(ctx, true) {
 			t.Fatal("a hung read should go frequent")
 		}
-		if took := time.Since(start); took < 100*time.Millisecond || took > time.Second {
-			t.Fatalf("hung read took %s, want LeaderTimeout", took)
+		if took := time.Since(start); took != 20*time.Millisecond || store.gets.Load() != 2 {
+			t.Fatalf("got %d reads in %s, want two reads capped at FrequentInterval", store.gets.Load(), took)
 		}
 	})
 
@@ -1546,6 +1701,7 @@ func testElectionLoopIntervals(t *testing.T) {
 		elector, err := New(Options{Store: store, Config: &Config{
 			LockfileKey: "leader.json", ServerID: id, ServerAddr: id + ":8443",
 			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: infrequent, LeaderTimeout: 200 * time.Millisecond,
+			StoreTimeout: 8 * time.Millisecond,
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -1623,7 +1779,8 @@ func TestPeerModeIgnoresInfrequentInterval(t *testing.T) {
 		elector, err := New(Options{Store: store, Config: &Config{
 			LockfileKey: "leader.json", ServerID: id, ServerAddr: addr, ServerTokenPath: writeTokenFile(t, "token-"+strings.TrimPrefix(id, "server-")),
 			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: 10 * time.Second, LeaderTimeout: 200 * time.Millisecond,
-			PeerMode: true, PeerCACert: caCert,
+			StoreTimeout: 8 * time.Millisecond,
+			PeerMode:     true, PeerCACert: caCert,
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -1676,6 +1833,7 @@ func TestLeaseFencing(t *testing.T) {
 			// OnLoseLeadership may wait for it.
 			elector, store := newCountingElector(t, nil, Config{
 				FrequentInterval: 150 * time.Millisecond, LeaderTimeout: leaderTimeout,
+				StoreTimeout:        60 * time.Millisecond,
 				OnAcquireLeadership: func(context.Context) error { acquired <- struct{}{}; return nil },
 				OnLoseLeadership:    func(context.Context) error { lost <- time.Now(); return nil },
 			})
@@ -1742,6 +1900,7 @@ func TestWaitForLeadership(t *testing.T) { synctest.Test(t, testWaitForLeadershi
 func testWaitForLeadership(t *testing.T) {
 	elector, store := newCountingElector(t, nil, Config{
 		FrequentInterval: 50 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
+		StoreTimeout: 20 * time.Millisecond,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1815,6 +1974,7 @@ func testStopLetsLoseHookFinish(t *testing.T) {
 	var hookCtxErr error
 	elector, store := newCountingElector(t, nil, Config{
 		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 100 * time.Millisecond,
+		StoreTimeout: 8 * time.Millisecond,
 		OnLoseLeadership: func(ctx context.Context) error {
 			close(entered)
 			<-release
@@ -1870,6 +2030,7 @@ func TestLeaderShutdownDeadline(t *testing.T) {
 		results := make(chan result, 1)
 		elector, store := newCountingElector(t, nil, Config{
 			FrequentInterval: 50 * time.Millisecond, LeaderTimeout: leaderTimeout, LeaderShutdownGrace: grace,
+			StoreTimeout: 20 * time.Millisecond,
 			OnLoseLeadership: func(ctx context.Context) error {
 				deadline, ok := LeaderShutdownDeadline(ctx)
 				results <- result{deadline, ok}
@@ -1953,6 +2114,7 @@ func TestResign(t *testing.T) {
 		var store *countingStorage
 		elector, store = newCountingElector(t, nil, Config{
 			FrequentInterval: 20 * time.Millisecond, InfrequentInterval: infrequent, LeaderTimeout: leaderTimeout,
+			StoreTimeout: 8 * time.Millisecond,
 			OnAcquireLeadership: func(context.Context) error {
 				return onAcquire(elector, int(acquired.Add(1)))
 			},
@@ -2119,19 +2281,19 @@ func (s *lateAckStorage) Put(ctx context.Context, key string, data []byte, opts 
 	return info, err
 }
 
-// TestLateClaimAcknowledgement checks that a claim acknowledged after its
-// lease ran out doesn't lead, as another instance may already have taken
-// over, and that the next claim acknowledged in time does.
+// TestLateClaimAcknowledgement checks the write deadline even when the
+// store returns success and the lease itself hasn't expired yet.
 func TestLateClaimAcknowledgement(t *testing.T) { synctest.Test(t, testLateClaimAcknowledgement) }
 
 // testLateClaimAcknowledgement compares a late claim response with a timely retry.
 func testLateClaimAcknowledgement(t *testing.T) {
 	mock := memory.New()
-	store := &lateAckStorage{Store: mock, delay: 150 * time.Millisecond}
+	store := &lateAckStorage{Store: mock, delay: 20 * time.Millisecond}
 	acquired := 0
 	elector, err := New(Options{Store: store, Config: &Config{
 		LockfileKey: "leader.json", ServerID: "server-1",
 		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 100 * time.Millisecond,
+		StoreTimeout:        8 * time.Millisecond,
 		OnAcquireLeadership: func(context.Context) error { acquired++; return nil },
 	}})
 	if err != nil {
@@ -2159,6 +2321,7 @@ func testStartDuringStop(t *testing.T) {
 	release := make(chan struct{})
 	elector, store := newCountingElector(t, nil, Config{
 		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
+		StoreTimeout: 8 * time.Millisecond,
 		OnLoseLeadership: func(context.Context) error {
 			entered <- struct{}{}
 			<-release
@@ -2212,6 +2375,7 @@ func testStartContextCancel(t *testing.T) {
 	var lost atomic.Int32
 	elector, store := newCountingElector(t, nil, Config{
 		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
+		StoreTimeout:     8 * time.Millisecond,
 		OnLoseLeadership: func(context.Context) error { lost.Add(1); return nil },
 	})
 	runCtx, cancelRun := context.WithCancel(context.Background())
@@ -2257,6 +2421,7 @@ func testConfigOwnership(t *testing.T) {
 	cfg := &Config{
 		LockfileKey: "leader.json", ServerID: "server-1",
 		FrequentInterval: 20 * time.Millisecond, LeaderTimeout: 200 * time.Millisecond,
+		StoreTimeout:     8 * time.Millisecond,
 		OnLoseLeadership: func(context.Context) error { lost.Add(1); return nil },
 	}
 	elector, err := New(Options{Store: memory.New(), Config: cfg})
