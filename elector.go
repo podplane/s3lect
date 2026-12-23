@@ -608,7 +608,7 @@ func (e *Elector) performElectionCycle(ctx context.Context, stable bool) bool {
 		// token, or after our lease ran out), claim it below so the acquire
 		// hook runs.
 		if isLeader && ownRecord && leaderActive {
-			written, err := e.updateLeaderRecord(storageCtx, cfg, coordination.PutOptions{IfMatch: leaderRecord.Version}, leaderRecord.Term)
+			written, err := e.updateLeaderRecord(storageCtx, cfg, coordination.IfMatch(leaderRecord.Version), leaderRecord.Term)
 			if err != nil {
 				e.logger.Error("Failed to update leader record", "error", err)
 				e.incrementFailureCount()
@@ -812,14 +812,15 @@ func (e *Elector) readLeaderRecord(ctx context.Context, cfg *Config) (*LeaderRec
 	return &record, nil
 }
 
-// putLeaderRecord retries the same bytes and condition once. A conflict on
-// retry may mean the first write committed but its response was lost. Only
-// the exact record confirms success and supplies a version we can renew.
-func (e *Elector) putLeaderRecord(ctx context.Context, cfg *Config, data []byte, opts coordination.PutOptions) (coordination.RecordInfo, error) {
+// putLeaderRecord writes data under cond, and retries the same bytes and
+// condition once. A conflict on retry may mean the first write committed but
+// its response was lost. Only the exact record confirms success and supplies
+// a version we can renew.
+func (e *Elector) putLeaderRecord(ctx context.Context, cfg *Config, data []byte, cond coordination.PutOption) (coordination.RecordInfo, error) {
 	put := func() (coordination.RecordInfo, error) {
 		attempt, cancel := context.WithTimeout(ctx, cfg.StoreTimeout)
 		defer cancel()
-		return e.store.Put(attempt, cfg.LockfileKey, data, opts)
+		return e.store.Put(attempt, cfg.LockfileKey, data, cond)
 	}
 	info, err := put()
 	if !retryStoreCall(ctx, err) {
@@ -838,9 +839,8 @@ func (e *Elector) putLeaderRecord(ctx context.Context, cfg *Config, data []byte,
 }
 
 // updateLeaderRecord writes the leader record with the given term, under
-// opts' condition. It returns when the write started, which leases are timed
-// from.
-func (e *Elector) updateLeaderRecord(ctx context.Context, cfg *Config, opts coordination.PutOptions, term uint64) (time.Time, error) {
+// cond. It returns when the write started, which leases are timed from.
+func (e *Elector) updateLeaderRecord(ctx context.Context, cfg *Config, cond coordination.PutOption, term uint64) (time.Time, error) {
 	started := time.Now()
 	record := &LeaderRecord{
 		LeaderID:    cfg.ServerID,
@@ -858,7 +858,7 @@ func (e *Elector) updateLeaderRecord(ctx context.Context, cfg *Config, opts coor
 	deadline := started.Add(cfg.FrequentInterval)
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	info, err := e.putLeaderRecord(ctx, cfg, data, opts)
+	info, err := e.putLeaderRecord(ctx, cfg, data, cond)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -908,11 +908,11 @@ func LeaderTerm(ctx context.Context) (term uint64, ok bool) {
 // through conditional writes
 func (e *Elector) attemptLeadership(ctx context.Context, cfg *Config, currentRecord *LeaderRecord, term uint64) (time.Time, error) {
 	// Replace the record we read, or create it if there wasn't one
-	opts := coordination.PutOptions{IfNotExist: true}
+	cond := coordination.IfNotExist()
 	if currentRecord != nil {
-		opts = coordination.PutOptions{IfMatch: currentRecord.Version}
+		cond = coordination.IfMatch(currentRecord.Version)
 	}
-	return e.updateLeaderRecord(ctx, cfg, opts, term)
+	return e.updateLeaderRecord(ctx, cfg, cond, term)
 }
 
 // isOwn reports whether this instance wrote record. Records from another
@@ -996,7 +996,7 @@ func (e *Elector) resignLeadership(ctx context.Context, wasLeader bool) {
 		e.logger.Warn("Failed to marshal resignation record", "error", err)
 		return
 	}
-	if _, err := e.putLeaderRecord(ctx, cfg, data, coordination.PutOptions{IfMatch: record.Version}); err != nil {
+	if _, err := e.putLeaderRecord(ctx, cfg, data, coordination.IfMatch(record.Version)); err != nil {
 		e.logger.Warn("Failed to update leader record during resignation", "error", err)
 	} else {
 		e.logger.Info("Successfully resigned from leadership")

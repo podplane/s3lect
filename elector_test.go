@@ -55,12 +55,13 @@ func (s *resignationStorage) Get(ctx context.Context, key string) (coordination.
 
 // Put runs the beforePut check, which can also sneak in a write from
 // another server, then fails if the context is already done.
-func (s *resignationStorage) Put(ctx context.Context, key string, data []byte, opts coordination.PutOptions) (coordination.RecordInfo, error) {
+func (s *resignationStorage) Put(ctx context.Context, key string, data []byte, options ...coordination.PutOption) (coordination.RecordInfo, error) {
+	opts := coordination.NewPutOptions(options...)
 	s.beforePut(ctx, opts.IfMatch)
 	if err := ctx.Err(); err != nil {
 		return coordination.RecordInfo{}, err
 	}
-	return s.Store.Put(ctx, key, data, opts)
+	return s.Store.Put(ctx, key, data, options...)
 }
 
 // TestResignationAfterHookCancellation checks that resigning still works when
@@ -85,7 +86,7 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.Put(context.Background(), key, data, coordination.PutOptions{IfNotExist: true}); err != nil {
+			if _, err := store.Put(context.Background(), key, data, coordination.IfNotExist()); err != nil {
 				t.Fatal(err)
 			}
 			_, originalVersion, err := getRecord(context.Background(), store, key)
@@ -128,7 +129,7 @@ func TestResignationAfterHookCancellation(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if _, err := store.Put(context.Background(), key, competingData, coordination.PutOptions{IfMatch: version}); err != nil {
+						if _, err := store.Put(context.Background(), key, competingData, coordination.IfMatch(version)); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -1091,11 +1092,12 @@ type putCall struct {
 }
 
 // Put records the call before forwarding it.
-func (s *spyStore) Put(ctx context.Context, key string, data []byte, opts coordination.PutOptions) (coordination.RecordInfo, error) {
+func (s *spyStore) Put(ctx context.Context, key string, data []byte, options ...coordination.PutOption) (coordination.RecordInfo, error) {
+	opts := coordination.NewPutOptions(options...)
 	s.mu.Lock()
 	s.puts = append(s.puts, putCall{Key: key, Opts: opts})
 	s.mu.Unlock()
-	return s.Store.Put(ctx, key, data, opts)
+	return s.Store.Put(ctx, key, data, options...)
 }
 
 // countingStorage counts reads and writes, and can make them fail.
@@ -1134,7 +1136,7 @@ func (s *countingStorage) Get(ctx context.Context, key string) (coordination.Rec
 }
 
 // Put counts attempts and records when the last successful write began.
-func (s *countingStorage) Put(ctx context.Context, key string, data []byte, opts coordination.PutOptions) (info coordination.RecordInfo, err error) {
+func (s *countingStorage) Put(ctx context.Context, key string, data []byte, opts ...coordination.PutOption) (info coordination.RecordInfo, err error) {
 	s.puts.Add(1)
 	start := time.Now()
 	defer func() {
@@ -1148,7 +1150,7 @@ func (s *countingStorage) Put(ctx context.Context, key string, data []byte, opts
 	if s.failPuts.Load() {
 		return coordination.RecordInfo{}, errors.New("injected write failure")
 	}
-	return s.Store.Put(ctx, key, data, opts)
+	return s.Store.Put(ctx, key, data, opts...)
 }
 
 // newCountingElector creates "server-1", with record already in storage if
@@ -1162,7 +1164,7 @@ func newCountingElector(t *testing.T, record *LeaderRecord, cfg Config) (*Electo
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := mock.Put(context.Background(), cfg.LockfileKey, data, coordination.PutOptions{IfNotExist: true}); err != nil {
+		if _, err := mock.Put(context.Background(), cfg.LockfileKey, data, coordination.IfNotExist()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1197,7 +1199,7 @@ func TestRenewalVersion(t *testing.T) {
 		if store.gets.Load() != 2 || store.puts.Load() != 8 || !e.HoldsTerm(1) {
 			t.Fatal("expected one recovery read followed by chained renewals")
 		}
-		if _, err := store.Put(t.Context(), "leader.json", []byte(`{"leaderID":"other","term":2}`), coordination.PutOptions{IfMatch: e.renewalRecord.Version}); err != nil {
+		if _, err := store.Put(t.Context(), "leader.json", []byte(`{"leaderID":"other","term":2}`), coordination.IfMatch(e.renewalRecord.Version)); err != nil {
 			t.Fatal(err)
 		}
 		cycle()
@@ -1221,7 +1223,8 @@ type timeoutStore struct {
 
 // Put times out the first attempt and checks that the retry preserves
 // the original bytes and write condition.
-func (s *timeoutStore) Put(ctx context.Context, key string, data []byte, opts coordination.PutOptions) (coordination.RecordInfo, error) {
+func (s *timeoutStore) Put(ctx context.Context, key string, data []byte, options ...coordination.PutOption) (coordination.RecordInfo, error) {
+	opts := coordination.NewPutOptions(options...)
 	s.puts++
 	if s.puts == 1 {
 		s.firstData, s.firstOpts = string(data), opts
@@ -1229,7 +1232,7 @@ func (s *timeoutStore) Put(ctx context.Context, key string, data []byte, opts co
 			if s.conflict {
 				data = []byte(`{"leaderID":"other","term":2}`)
 			}
-			if _, err := s.Store.Put(ctx, key, data, opts); err != nil {
+			if _, err := s.Store.Put(ctx, key, data, options...); err != nil {
 				return coordination.RecordInfo{}, err
 			}
 		}
@@ -1242,7 +1245,7 @@ func (s *timeoutStore) Put(ctx context.Context, key string, data []byte, opts co
 	if s.stallRead {
 		time.Sleep(1900 * time.Millisecond)
 	}
-	return s.Store.Put(ctx, key, data, opts)
+	return s.Store.Put(ctx, key, data, options...)
 }
 
 // Get counts reads and can stall the confirmation read until its deadline.
@@ -1352,11 +1355,11 @@ type conflictBucket struct {
 }
 
 // Put returns storage.ErrConflict instead of writing if failNext is set.
-func (b *conflictBucket) Put(ctx context.Context, key string, body io.Reader, size int64, opts storage.PutOptions) (storage.ObjectInfo, error) {
+func (b *conflictBucket) Put(ctx context.Context, key string, body io.Reader, size int64, opts ...storage.PutOption) (storage.ObjectInfo, error) {
 	if b.failNext.Swap(false) {
 		return storage.ObjectInfo{}, fmt.Errorf("put %s: %w", key, storage.ErrConflict)
 	}
-	return b.Bucket.Put(ctx, key, body, size, opts)
+	return b.Bucket.Put(ctx, key, body, size, opts...)
 }
 
 // TestRenewalConflict checks that a leader steps down as soon as a renewal
@@ -2088,7 +2091,7 @@ func TestLeaderShutdownDeadline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.Store.Put(context.Background(), "leader.json", data, coordination.PutOptions{IfMatch: version}); err != nil {
+		if _, err := store.Store.Put(context.Background(), "leader.json", data, coordination.IfMatch(version)); err != nil {
 			t.Fatal(err)
 		}
 		elector.performElectionCycle(context.Background(), false)
@@ -2275,8 +2278,8 @@ type lateAckStorage struct {
 }
 
 // Put delays the response without delaying the write itself.
-func (s *lateAckStorage) Put(ctx context.Context, key string, data []byte, opts coordination.PutOptions) (coordination.RecordInfo, error) {
-	info, err := s.Store.Put(ctx, key, data, opts)
+func (s *lateAckStorage) Put(ctx context.Context, key string, data []byte, opts ...coordination.PutOption) (coordination.RecordInfo, error) {
+	info, err := s.Store.Put(ctx, key, data, opts...)
 	time.Sleep(s.delay)
 	return info, err
 }
@@ -2471,7 +2474,7 @@ func TestLeaderTerm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mock.Put(context.Background(), "leader.json", data, coordination.PutOptions{IfNotExist: true}); err != nil {
+	if _, err := mock.Put(context.Background(), "leader.json", data, coordination.IfNotExist()); err != nil {
 		t.Fatal(err)
 	}
 	var hookTerms []uint64

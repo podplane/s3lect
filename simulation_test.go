@@ -78,7 +78,8 @@ func (s *simStorage) Get(ctx context.Context, key string) (coordination.Record, 
 }
 
 // Put simulates failures before or after a commit, even if the caller times out.
-func (s *simStorage) Put(ctx context.Context, key string, data []byte, opts coordination.PutOptions) (coordination.RecordInfo, error) {
+func (s *simStorage) Put(ctx context.Context, key string, data []byte, options ...coordination.PutOption) (coordination.RecordInfo, error) {
+	opts := coordination.NewPutOptions(options...)
 	if s.chance(20) {
 		_ = sleepCtx(ctx, s.delay())
 		return coordination.RecordInfo{}, errors.New("injected write failure")

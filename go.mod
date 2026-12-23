@@ -4,4 +4,4 @@ go 1.27.0
 
 toolchain go1.27.5
 
-require github.com/podplane/adapters v0.1.2
+require github.com/podplane/adapters v0.2.0
