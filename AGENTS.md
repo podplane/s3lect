@@ -1,6 +1,6 @@
 # S3lect — Agent Guide
 
-S3lect is a Go library for leader election over a `coordination.Store` from `github.com/podplane/adapters`, such as S3 or other object storage, DynamoDB, or Firestore. Its module path is `github.com/podplane/s3lect/v2`. It has no binaries. Netsy and Nstance import it, and Podplane uses it through them, so any change to its public API or behaviour affects all three.
+S3lect is a Go library for leader election over a `coordination.Store` from `github.com/podplane/adapters`, such as S3 or other object storage, DynamoDB, or Firestore. Its module path is `github.com/podplane/s3lect/v3`. It has no binaries. Netsy and Nstance import it, and Podplane uses it through them, so any change to its public API or behaviour affects all three.
 
 ## Commands
 

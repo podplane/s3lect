@@ -1,4 +1,4 @@
-module github.com/podplane/s3lect/v2
+module github.com/podplane/s3lect/v3
 
 go 1.27.0
 

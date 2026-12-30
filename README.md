@@ -243,7 +243,9 @@ Run `make help` to list every target. Commits need a DCO sign-off (`git commit -
 
 ## Releases
 
-S3lect is a Go module, `github.com/podplane/s3lect/v2`, so a release is a semantic version tag on `main`, such as `v2.1.0`, which Go fetches from the module proxy. There are no binaries or release artifacts. To release, run `make tag VERSION=v2.1.0` on a commit whose CI has passed, then push the tag.
+S3lect is a Go module, `github.com/podplane/s3lect/v3`, so a release is a semantic version tag on `main`, such as `v3.0.0`, which Go fetches from the module proxy. There are no binaries or release artifacts. To release, run `make tag VERSION=v3.0.0` on a commit whose CI has passed, then push the tag.
+
+When upgrading from v2, change the import path to `github.com/podplane/s3lect/v3`. If you implement `coordination.Store`, change the last parameter of `Put` from `opts coordination.PutOptions` to `opts ...coordination.PutOption`.
 
 ## License
 
